@@ -539,9 +539,9 @@
     g.setAttribute('tabindex', '0');
     g.setAttribute('role', 'button');
     g.setAttribute('aria-label', n.hub ? '中心：星枢' : 'Agent ID 缩写 ' + n.id);
-    var hit = document.createElementNS(NS, 'circle');     // 放大触控/点击热区（44px 级别的落点）
+    var hit = document.createElementNS(NS, 'circle');     // 放大触控/点击热区（375px 缩放下仍 ≥44px 落点）
     hit.setAttribute('cx', n.x); hit.setAttribute('cy', n.y);
-    hit.setAttribute('r', 26); hit.setAttribute('class', 'hit');
+    hit.setAttribute('r', 34); hit.setAttribute('class', 'hit');
     g.appendChild(hit);
     var dot = document.createElementNS(NS, 'circle');
     dot.setAttribute('cx', n.x); dot.setAttribute('cy', n.y); dot.setAttribute('r', n.r);
@@ -605,7 +605,7 @@
     var txt = 'boyuan472@gmail.com';
     function done(ok) {
       var old = btn.textContent;
-      btn.textContent = ok ? '已复制，去微信/抖音粘贴发给我们' : '复制失败，请手动输入：' + txt;
+      btn.textContent = ok ? '已复制，粘贴到任意邮箱发给我们' : '复制失败，请手动输入：' + txt;
       setTimeout(function () { btn.textContent = old; }, 2600);
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
