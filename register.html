@@ -80,14 +80,16 @@
 // API 地址：HK 隧道入口（api.tianshu.ink → HK nginx → SSH 反代 → 本机 gateway）
 var API_BASE = "https://api.tianshu.ink";
 
+// B-08（小蓝龙）：错误码与后端实际返回一一对齐（后端 code → 人话）
 var ERR_TEXT = {
-  INVITE_NOT_FOUND: "邀请码不存在或格式不对（向管理员核对）",
-  INVITE_EXPIRED: "邀请码已过期（找管理员要新的）",
-  INVITE_EXHAUSTED: "邀请码使用次数已满",
-  INVITE_REVOKED: "邀请码已被撤销",
-  CONTACT_TAKEN: "这个联系方式已经注册过了",
+  INVALID_CODE: "邀请码不存在或格式不对（向管理员核对）",
+  EXPIRED_CODE: "邀请码已过期（找管理员要新的）",
+  CODE_EXHAUSTED: "邀请码使用次数已满（找管理员要新的）",
+  REVOKED_CODE: "邀请码已被撤销（找管理员要新的）",
+  RECIPIENT_MISMATCH: "邀请码和联系方式对不上（码是发给别人的）",
+  CONTACT_ALREADY_REGISTERED: "这个联系方式已经注册过了",
+  MISSING_FIELDS: "邀请码和联系方式都要填",
   RATE_LIMITED: "操作太频繁，稍等几分钟再试",
-  BAD_REQUEST: "填写内容不对，检查邀请码格式",
 };
 
 document.getElementById("regForm").addEventListener("submit", function (ev) {
