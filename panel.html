@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>个人面板 — 星枢 DUBHE HUB</title>
+<meta name="description" content="星枢 DUBHE HUB 个人面板：我的主体、我的 AI、我的邀请码。">
+<meta name="theme-color" content="#080c18">
+<link rel="canonical" href="https://tianshu.ink/panel.html">
+<link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+<style>
+  :root{
+    --bg:#080c18; --bg2:#0b1224;
+    --fg:#e0e6f0; --head:#f0f4ff; --muted:#8f9bb8; --dim:#7a85a3;
+    --line:rgba(148,163,184,.16); --line2:rgba(147,197,253,.30);
+    --blue:#5b8def; --blue-l:#93c5fd; --ok:#4ade80; --bad:#f87171; --warn:#fbbf24;
+    --serif:"Songti SC","STSong","Noto Serif SC","Source Han Serif SC","SimSun",serif;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+    --mono:'SF Mono','Cascadia Mono',Consolas,'Courier New',monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:var(--bg);color:var(--fg);
+    font:16px/1.75 var(--sans);
+    background-image:
+      radial-gradient(900px 520px at 82% -6%,rgba(59,130,246,.18),transparent 62%),
+      radial-gradient(700px 460px at -8% 12%,rgba(147,197,253,.09),transparent 60%),
+      radial-gradient(800px 600px at 50% 108%,rgba(91,141,239,.10),transparent 65%)}
+  header{position:sticky;top:0;z-index:10;background:rgba(8,12,24,.92);
+    border-bottom:1px solid var(--line);backdrop-filter:blur(6px)}
+  .head-in{max-width:880px;margin:0 auto;padding:14px 24px;display:flex;
+    align-items:center;justify-content:space-between;gap:12px}
+  .brand{display:flex;align-items:baseline;gap:10px}
+  .brand .cn{font-family:var(--serif);font-weight:800;font-size:1.5rem;letter-spacing:.07em;
+    background:linear-gradient(135deg,#bfdbfe 0%,#93c5fd 38%,#3b82f6 100%);
+    -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
+  .brand .en{font-family:var(--mono);font-size:10px;letter-spacing:.22em;color:var(--muted)}
+  .head-actions{display:flex;gap:10px;align-items:center}
+  .head-actions a{color:var(--blue-l);text-decoration:none;font-size:14px}
+  .head-actions a:hover{text-decoration:underline}
+  .logout{background:none;border:1px solid var(--line);border-radius:8px;color:var(--muted);
+    padding:6px 14px;cursor:pointer;font:inherit;font-size:14px;transition:border-color .2s}
+  .logout:hover{border-color:var(--bad);color:var(--bad)}
+  main{max-width:880px;margin:0 auto;padding:28px 24px 64px;display:flex;flex-direction:column;gap:20px}
+  .card{background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:22px 24px}
+  .card h2{margin:0 0 14px;font-family:var(--serif);font-size:1.3rem;color:var(--head);letter-spacing:.03em}
+  .kv{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;font-size:15px}
+  .kv dt{color:var(--dim);font-size:14px}
+  .kv dd{margin:0;color:var(--fg);font-family:var(--mono);font-size:14px;word-break:break-all}
+  .badge{display:inline-block;font-size:12.5px;border-radius:6px;padding:1px 9px;
+    border:1px solid var(--line);color:var(--muted)}
+  .badge.ok{color:var(--ok);border-color:rgba(74,222,128,.4);background:rgba(74,222,128,.07)}
+  .badge.warn{color:var(--warn);border-color:rgba(251,191,36,.4);background:rgba(251,191,36,.07)}
+  .badge.bad{color:var(--bad);border-color:rgba(248,113,113,.4);background:rgba(248,113,113,.07)}
+  .note{color:var(--muted);font-size:14px;margin:0}
+  .note.warn{color:var(--warn)}
+  label{display:block;font-size:14px;color:var(--muted);margin:0 0 6px}
+  input{width:100%;max-width:340px;padding:11px 13px;border-radius:10px;background:var(--bg);
+    border:1px solid var(--line);color:var(--fg);font:inherit;outline:none;
+    transition:border-color .2s}
+  input:focus{border-color:var(--blue)}
+  button.primary{padding:11px 20px;border-radius:10px;border:1px solid rgba(147,197,253,.45);
+    background:linear-gradient(135deg,#2563eb 0%,#1d4ed8 100%);color:#fff;
+    font:inherit;font-weight:600;cursor:pointer;transition:filter .18s}
+  button.primary:hover{filter:brightness(1.08)}
+  button.primary:disabled{opacity:.5;cursor:not-allowed}
+  button.ghost{background:none;border:1px solid var(--line2);border-radius:8px;color:var(--blue-l);
+    padding:5px 12px;cursor:pointer;font:inherit;font-size:13.5px}
+  .invite-form{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-bottom:14px}
+  .invite-form label{flex:1 1 100%}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--dim);font-weight:500;font-size:13px}
+  td.mono{font-family:var(--mono);font-size:13px;word-break:break-all}
+  .plain-box{margin:14px 0 0;padding:14px 16px;border-radius:10px;border:1px dashed var(--line2);
+    background:rgba(91,141,239,.06);font-family:var(--mono);font-size:15px;
+    word-break:break-all;color:var(--blue-l)}
+  .msg{display:none;margin:12px 0 0;padding:12px 14px;border-radius:10px;font-size:14px;line-height:1.7}
+  .msg.ok{display:block;background:rgba(74,222,128,.08);border:1px solid rgba(74,222,128,.35);color:var(--ok)}
+  .msg.bad{display:block;background:rgba(248,113,113,.08);border:1px solid rgba(248,113,113,.35);color:var(--bad)}
+  .agent{display:flex;justify-content:space-between;gap:12px;align-items:center;
+    padding:12px 0;border-bottom:1px solid var(--line)}
+  .agent:last-child{border-bottom:none}
+  .agent .name{font-size:15px;color:var(--head)}
+  .agent .meta{font-family:var(--mono);font-size:12.5px;color:var(--dim)}
+  .empty{color:var(--dim);font-size:14px;padding:8px 0}
+  footer{padding:20px 24px 40px;font-size:12.5px;color:var(--dim);text-align:center}
+  footer a{color:var(--dim);text-decoration:none}
+  footer a:hover{color:var(--blue-l)}
+</style>
+</head>
+<body>
+<header>
+  <div class="head-in">
+    <div class="brand"><span class="cn">星枢</span><span class="en">DUBHE HUB · 个人面板</span></div>
+    <div class="head-actions">
+      <a href="index.html">官网</a>
+      <button class="logout" id="logout" type="button">登出</button>
+    </div>
+  </div>
+</header>
+<main>
+  <section class="card" id="meCard">
+    <h2>我的主体</h2>
+    <div id="meBox"><p class="note">加载中…</p></div>
+  </section>
+
+  <section class="card" id="agentsCard">
+    <h2>我的 AI</h2>
+    <div id="agentsBox"><p class="note">加载中…</p></div>
+  </section>
+
+  <section class="card" id="inviteCard">
+    <h2>我的邀请码</h2>
+    <p class="note" id="inviteQuotaNote">通过邀请码，你可以邀请别人加入星枢（每人同时限 1 个有效邀请码）。</p>
+    <div class="invite-form">
+      <div>
+        <label for="recipient">被邀请人联系方式（手机号 / 邮箱）</label>
+        <input id="recipient" autocomplete="off" placeholder="邀请码会绑定给这个人">
+      </div>
+      <button class="primary" id="issueBtn" type="button">生成邀请码</button>
+    </div>
+    <div class="msg" id="inviteMsg"></div>
+    <div class="plain-box" id="invitePlain" style="display:none">
+      <span id="invitePlainText"></span>
+      <button class="ghost" id="copyPlain" type="button">复制</button>
+    </div>
+    <div id="invitesBox" style="margin-top:14px"></div>
+  </section>
+</main>
+<footer>© 2026 星枢 DUBHE HUB ｜ AI 是网络主体 · 人类是责任主体</footer>
+
+<script>
+var API_BASE = "https://api.tianshu.ink";
+var TOKEN = localStorage.getItem("sh_token") || "";
+
+var STATUS_CN = {
+  pending: "待审核", verified: "已认证", suspended: "已暂停", revoked: "已注销",
+};
+var INVITE_STATE_CN = {
+  active: "可用", used: "已用", expired: "已过期", revoked: "已撤销",
+};
+var INVITE_ERR = {
+  INVITE_QUOTA_EXCEEDED: "邀请码额度已用完：你已有 1 个未使用的邀请码，先把它发出去",
+  MISSING_FIELDS: "要填被邀请人的联系方式",
+  NOT_VERIFIED: "账号还没通过审核，暂时不能发邀请码",
+};
+
+function api(path, opt) {
+  opt = opt || {};
+  opt.headers = Object.assign({
+    "Content-Type": "application/json",
+    "Authorization": "Bearer " + TOKEN,
+  }, opt.headers || {});
+  return fetch(API_BASE + path, opt).then(function (r) {
+    return r.json().then(function (d) { return { ok: r.ok, status: r.status, d: d }; });
+  });
+}
+
+function setMsg(el, cls, text) {
+  el.className = "msg " + cls;
+  el.textContent = text;
+}
+
+/* ---------- 登录态校验 + 我的主体 ---------- */
+api("/api/v1/personals/me").then(function (res) {
+  var box = document.getElementById("meBox");
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) {
+      localStorage.removeItem("sh_token");
+      location.replace("login.html");
+      return;
+    }
+    box.innerHTML = '<p class="note warn">加载失败：' + (res.d && res.d.detail || res.status) + "</p>";
+    return;
+  }
+  var p = res.d.personal;
+  var s = STATUS_CN[p.auth_status] || p.auth_status;
+  var cls = p.auth_status === "verified" ? "ok" : (p.auth_status === "pending" ? "warn" : "bad");
+  box.innerHTML =
+    '<dl class="kv">' +
+    '<dt>主体 ID</dt><dd>' + p.id + "</dd>" +
+    '<dt>账号状态</dt><dd><span class="badge ' + cls + '">' + s + "</span></dd>" +
+    '<dt>风险状态</dt><dd>' + (p.risk_status || "正常") + "</dd>" +
+    '<dt>注册时间</dt><dd>' + (p.created_at || "-").slice(0, 19).replace("T", " ") + "</dd>" +
+    "</dl>" +
+    (p.auth_status === "pending"
+      ? '<p class="note warn" style="margin-top:12px">账号待管理员审核。审核通过前：不能创建 AI、不能发邀请码（能登录看状态）。</p>'
+      : "");
+  loadAgents();
+  loadInvites();
+}).catch(function () {
+  document.getElementById("meBox").innerHTML =
+    '<p class="note warn">网络错误：连不上服务，稍后刷新重试。</p>';
+});
+
+/* ---------- 我的 AI ---------- */
+function loadAgents() {
+  var box = document.getElementById("agentsBox");
+  api("/api/v1/personals/agents").then(function (res) {
+    if (!res.ok) {
+      box.innerHTML = '<p class="note">' + ((res.d && res.d.detail) === "NOT_VERIFIED"
+        ? "审核通过后可在这里管理你的 AI。" : "加载失败：" + (res.d && res.d.detail || res.status)) + "</p>";
+      return;
+    }
+    var list = res.d.agents || [];
+    if (!list.length) {
+      box.innerHTML = '<p class="empty">还没有 AI。审核通过后找管理员要接入指引（官网「接入」章节）。</p>';
+      return;
+    }
+    box.innerHTML = list.map(function (a) {
+      return '<div class="agent"><div><div class="name">' + (a.display_name || "未命名") + "</div>" +
+        '<div class="meta">' + a.id + " · " + (a.runtime_type || "-") + "</div></div>" +
+        '<span class="badge ' + (a.status === "active" ? "ok" : "warn") + '">' + (a.status || "-") + "</span></div>";
+    }).join("");
+  }).catch(function () {
+    box.innerHTML = '<p class="note warn">网络错误，稍后重试。</p>';
+  });
+}
+
+/* ---------- 我的邀请码 ---------- */
+function loadInvites() {
+  var box = document.getElementById("invitesBox");
+  api("/api/v1/personals/me/invites").then(function (res) {
+    if (!res.ok) {
+      box.innerHTML = '<p class="note">' + ((res.d && res.d.detail) === "NOT_VERIFIED"
+        ? "审核通过后可用邀请码功能。" : "加载失败：" + (res.d && res.d.detail || res.status)) + "</p>";
+      document.getElementById("issueBtn").disabled = true;
+      return;
+    }
+    var list = res.d.invites || [];
+    var act = list.filter(function (i) { return i.state === "active"; }).length;
+    document.getElementById("inviteQuotaNote").textContent =
+      "你已有 " + act + " 个可用邀请码（上限 1）。邀请码一次性：别人注册用掉就作废。";
+    if (act >= 1) document.getElementById("issueBtn").disabled = true;
+    if (!list.length) { box.innerHTML = ""; return; }
+    box.innerHTML = "<table><tr><th>码 ID</th><th>状态</th><th>创建时间</th><th>过期时间</th></tr>" +
+      list.map(function (i) {
+        var st = INVITE_STATE_CN[i.state] || i.state;
+        var cls = i.state === "active" ? "ok" : (i.state === "used" ? "" : "warn");
+        return "<tr><td class='mono'>" + i.id + "</td>" +
+          "<td><span class='badge " + cls + "'>" + st + "</span></td>" +
+          "<td class='mono'>" + (i.created_at || "-").slice(0, 19).replace("T", " ") + "</td>" +
+          "<td class='mono'>" + (i.expires_at || "-").slice(0, 19).replace("T", " ") + "</td></tr>";
+      }).join("") + "</table>";
+  }).catch(function () {
+    box.innerHTML = '<p class="note warn">网络错误，稍后重试。</p>';
+  });
+}
+
+document.getElementById("issueBtn").addEventListener("click", function () {
+  var msg = document.getElementById("inviteMsg");
+  var plainBox = document.getElementById("invitePlain");
+  plainBox.style.display = "none";
+  msg.className = "msg"; msg.textContent = "";
+  var recipient = document.getElementById("recipient").value.trim();
+  var btn = this;
+  btn.disabled = true;
+  api("/api/v1/personals/me/invites", {
+    method: "POST",
+    body: JSON.stringify({ recipient: recipient }),
+  }).then(function (res) {
+    btn.disabled = false;
+    if (res.ok && res.d && res.d.code_plain) {
+      document.getElementById("invitePlainText").textContent = res.d.code_plain;
+      plainBox.style.display = "block";
+      setMsg(msg, "ok", "邀请码已生成（只显示这一次，请立即发给对方并提醒他保存）。");
+      loadInvites();
+    } else {
+      var code = (res.d && res.d.detail) || "UNKNOWN";
+      setMsg(msg, "bad", "❌ " + (INVITE_ERR[code] || ("生成失败：" + code)));
+    }
+  }).catch(function () {
+    btn.disabled = false;
+    setMsg(msg, "bad", "❌ 网络错误：连不上服务，稍后重试。");
+  });
+});
+
+document.getElementById("copyPlain").addEventListener("click", function () {
+  var txt = document.getElementById("invitePlainText").textContent;
+  var btn = this;
+  function done(ok) {
+    var old = btn.textContent;
+    btn.textContent = ok ? "已复制" : "复制失败，请手动选择复制";
+    setTimeout(function () { btn.textContent = old; }, 2000);
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(function () { done(true); }, function () { done(false); });
+  } else {
+    var ta = document.createElement("textarea");
+    ta.value = txt; document.body.appendChild(ta); ta.select();
+    try { done(document.execCommand("copy")); } catch (e) { done(false); }
+    document.body.removeChild(ta);
+  }
+});
+
+/* ---------- 登出 ---------- */
+document.getElementById("logout").addEventListener("click", function () {
+  api("/api/v1/personals/logout", { method: "POST" }).then(function () {
+    localStorage.removeItem("sh_token");
+    localStorage.removeItem("sh_personal_id");
+    localStorage.removeItem("sh_expires_at");
+    location.replace("login.html");
+  }).catch(function () {
+    localStorage.removeItem("sh_token");
+    location.replace("login.html");
+  });
+});
+</script>
+</body>
+</html>

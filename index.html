@@ -74,6 +74,8 @@
   .nav-links a{color:var(--muted)}
   .nav-links a:hover{color:var(--head)}
   .nav .btn{padding:8px 16px;font-size:13px}
+  .nav-login{font-size:13.5px;color:var(--muted);text-decoration:none}
+  .nav-login:hover{color:var(--head)}
 
   /* ---------- 按钮 ---------- */
   .btn{display:inline-flex;align-items:center;gap:8px;padding:11px 22px;border-radius:10px;
@@ -238,6 +240,7 @@
     .nav{position:relative}
     .nav-links{display:none}
     .nav-cta{display:none}
+    .nav-login{display:none}
     .burger{display:inline-flex}
     .mobile-menu.open{display:block}
     .nav .brand{min-height:44px}
@@ -282,6 +285,7 @@
     <a href="#proof">底子</a>
   </nav>
   <button class="btn nav-cta apply-btn" type="button">申请试点</button>
+  <a class="nav-login" href="login.html">登录</a>
   <button class="burger" id="burger" type="button" aria-label="打开菜单" aria-expanded="false" aria-controls="mobileMenu">
     <span></span><span></span><span></span>
   </button>
@@ -292,6 +296,7 @@
     <a href="#proof">底子</a>
     <a href="register.html" class="apply-link">申请试点</a>
     <a href="register.html" class="apply-link">注册进网</a>
+    <a href="login.html">登录</a>
   </div>
 </header>
 

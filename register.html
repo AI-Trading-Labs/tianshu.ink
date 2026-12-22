@@ -74,7 +74,7 @@
   <p class="no-code">没有邀请码？邮箱 boyuan472@gmail.com 索取（微信 / 抖音私信也可以）</p>
 
   <div class="msg" id="msg"></div>
-  <div class="back"><a href="index.html">← 返回官网</a></div>
+  <div class="back"><a href="index.html">← 返回官网</a> ｜ <a href="login.html">已有账号？去登录</a></div>
 </main>
 <footer>© 2026 星枢 DUBHE HUB ｜ <a href="index.html">官网</a></footer>
 
@@ -116,7 +116,7 @@ document.getElementById("regForm").addEventListener("submit", function (ev) {
       var p = res.d.personal;
       msg.className = "msg ok";
       msg.innerHTML = "✅ 注册成功，等待管理员审核。<br>你的主体 ID：<span class='mono'>"
-        + p.id + "</span><br><span class='mono'>请记下它——审核通过后用它登录个人端。</span>";
+        + p.id + "</span><br><span class='mono'>请记下它——审核通过后管理员会发激活码，凭码到 <a href='login.html' style='color:inherit'>登录页</a> 进入个人面板。</span>";
     } else {
       var code = (res.d && res.d.detail) || "BAD_REQUEST";
       msg.className = "msg bad";
