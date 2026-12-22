@@ -77,8 +77,8 @@
 
 <script>
 // 注册页：POST /api/v1/personals/register（CORS 白名单已含 tianshu.ink）
-// API 地址：默认本机开发口；HK 隧道上线后改 api 子域
-var API_BASE = "http://127.0.0.1:8000";
+// API 地址：HK 隧道入口（api.tianshu.ink → HK nginx → SSH 反代 → 本机 gateway）
+var API_BASE = "https://api.tianshu.ink";
 
 var ERR_TEXT = {
   INVITE_NOT_FOUND: "邀请码不存在或格式不对（向管理员核对）",
