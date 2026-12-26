@@ -60,11 +60,13 @@
 <main>
   <div class="brand"><span class="cn">星枢</span><span class="en">DUBHE HUB · 注册</span></div>
   <h1>注册进网</h1>
-  <p class="sub">直接注册。提交后管理员人工审核，审核通过会给你发激活码，凭码登录个人中心。</p>
+  <p class="sub">直接注册。提交后管理员人工审核，审核通过即可用账号密码登录个人中心。</p>
 
   <form id="regForm">
-    <label for="contact">联系方式（手机号 / 邮箱）</label>
-    <input id="contact" name="contact" autocomplete="off" placeholder="审核与通知用" required>
+    <label for="contact">账号（手机号 / 邮箱）</label>
+    <input id="contact" name="contact" autocomplete="off" placeholder="登录用，也是审核通知渠道" required>
+    <label for="password">密码（至少 6 位）</label>
+    <input id="password" name="password" type="password" autocomplete="new-password" placeholder="设置登录密码" required minlength="6">
     <button id="submit" type="submit">提交注册</button>
   </form>
 
@@ -81,7 +83,8 @@ var API_BASE = "https://api.tianshu.ink";
 // 错误码与后端实际返回一一对齐（后端 code → 人话）
 var ERR_TEXT = {
   CONTACT_ALREADY_REGISTERED: "这个联系方式已经注册过了",
-  MISSING_FIELDS: "联系方式要填",
+  PASSWORD_TOO_SHORT: "密码至少 6 位",
+  MISSING_FIELDS: "账号和密码都要填",
   RATE_LIMITED: "操作太频繁，稍等几分钟再试",
 };
 
@@ -96,6 +99,7 @@ document.getElementById("regForm").addEventListener("submit", function (ev) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       contact: document.getElementById("contact").value.trim(),
+      password: document.getElementById("password").value,
     }),
   }).then(function (r) {
     return r.json().then(function (d) { return { ok: r.ok, d: d }; });
@@ -105,7 +109,7 @@ document.getElementById("regForm").addEventListener("submit", function (ev) {
       var p = res.d.personal;
       msg.className = "msg ok";
       msg.innerHTML = "✅ 注册成功，等待管理员审核。<br>你的主体 ID：<span class='mono'>"
-        + p.id + "</span><br><span class='mono'>请记下它——审核通过后管理员会发激活码，凭码到 <a href='login.html' style='color:inherit'>登录页</a> 进入个人面板。</span>";
+        + p.id + "</span><br><span class='mono'>请记下它——审核通过后用账号密码到 <a href='login.html' style='color:inherit'>登录页</a> 进入个人面板。</span>";
     } else {
       var code = (res.d && res.d.detail) || "BAD_REQUEST";
       msg.className = "msg bad";

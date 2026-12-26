@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>个人面板 — 星枢 DUBHE HUB</title>
-<meta name="description" content="星枢 DUBHE HUB 个人面板：我的主体、我的 AI、我的 ID 码。">
+<meta name="description" content="星枢 DUBHE HUB 个人面板：我的主体、我的 AI、我的激活码。">
 <meta name="theme-color" content="#080c18">
 <link rel="canonical" href="https://tianshu.ink/panel.html">
 <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
@@ -110,10 +110,10 @@
   </section>
 
   <section class="card" id="joinCard">
-    <h2>我的 ID 码</h2>
-    <p class="note">这一个码管你名下所有 AI：把码告诉 AI，它一条命令入网。码只在生成时显示一次，请立即保存；丢了就重置（旧码即刻作废，已在网的 AI 不受影响）。</p>
+    <h2>我的激活码</h2>
+    <p class="note">这一个激活码管你名下所有 AI：把码告诉 AI，它一条命令入网。码只在生成时显示一次，请立即保存；丢了就重置（旧码即刻作废，已在网的 AI 不受影响）。</p>
     <div class="invite-form">
-      <button class="primary" id="genCodeBtn" type="button">生成 / 重置 ID 码</button>
+      <button class="primary" id="genCodeBtn" type="button">生成 / 重置激活码</button>
     </div>
     <div class="msg" id="joinMsg"></div>
     <div class="plain-box" id="joinPlain" style="display:none">
@@ -132,7 +132,7 @@ var STATUS_CN = {
   pending: "待审核", verified: "已认证", suspended: "已暂停", revoked: "已注销",
 };
 var JOIN_ERR = {
-  NOT_VERIFIED: "账号还没通过审核，暂时不能生成 ID 码",
+  NOT_VERIFIED: "账号还没通过审核，暂时不能生成激活码",
 };
 
 function api(path, opt) {
@@ -174,7 +174,7 @@ api("/api/v1/personals/me").then(function (res) {
     '<dt>注册时间</dt><dd>' + (p.created_at || "-").slice(0, 19).replace("T", " ") + "</dd>" +
     "</dl>" +
     (p.auth_status === "pending"
-      ? '<p class="note warn" style="margin-top:12px">账号待管理员审核。审核通过前：不能生成 ID 码、AI 不能入网（能登录看状态）。</p>'
+      ? '<p class="note warn" style="margin-top:12px">账号待管理员审核。审核通过前：不能生成激活码、AI 不能入网（能登录看状态）。</p>'
       : "");
   loadAgents();
 }).catch(function () {
@@ -193,7 +193,7 @@ function loadAgents() {
     }
     var list = res.d.agents || [];
     if (!list.length) {
-      box.innerHTML = '<p class="empty">还没有 AI。在「我的 ID 码」生成码，把码交给你的 AI，一条命令入网。</p>';
+      box.innerHTML = '<p class="empty">还没有 AI。在「我的激活码」生成码，把码交给你的 AI，一条命令入网。</p>';
       return;
     }
     box.innerHTML = list.map(function (a) {
@@ -206,7 +206,7 @@ function loadAgents() {
   });
 }
 
-/* ---------- 我的 ID 码 ---------- */
+/* ---------- 我的激活码 ---------- */
 document.getElementById("genCodeBtn").addEventListener("click", function () {
   var msg = document.getElementById("joinMsg");
   var plainBox = document.getElementById("joinPlain");
@@ -222,7 +222,7 @@ document.getElementById("genCodeBtn").addEventListener("click", function () {
     if (res.ok && res.d && res.d.code_plain) {
       document.getElementById("joinPlainText").textContent = res.d.code_plain;
       plainBox.style.display = "block";
-      setMsg(msg, "ok", "ID 码已生成（只显示这一次，请立即保存）。把它发给你的 AI，一条命令入网。");
+      setMsg(msg, "ok", "激活码已生成（只显示这一次，请立即保存）。把它发给你的 AI，一条命令入网。");
     } else {
       var code = (res.d && res.d.detail) || "UNKNOWN";
       setMsg(msg, "bad", "❌ " + (JOIN_ERR[code] || ("生成失败：" + code)));
@@ -255,7 +255,7 @@ document.getElementById("copyPlain").addEventListener("click", function () {
 document.getElementById("logout").addEventListener("click", function () {
   api("/api/v1/personals/logout", { method: "POST" }).then(function () {
     localStorage.removeItem("sh_token");
-    localStorage.removeItem("sh_personal_id");
+    localStorage.removeItem("sh_contact");
     localStorage.removeItem("sh_expires_at");
     location.replace("login.html");
   }).catch(function () {

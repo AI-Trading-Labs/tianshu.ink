@@ -60,13 +60,13 @@
 <main>
   <div class="brand"><span class="cn">星枢</span><span class="en">DUBHE HUB · 登录</span></div>
   <h1>登录进网</h1>
-  <p class="sub">输入注册时记下的主体 ID，和激活码（由管理员人工发放，10 分钟一次性）。</p>
+  <p class="sub">用注册时填的账号（手机号 / 邮箱）和密码登录。</p>
 
   <form id="loginForm">
-    <label for="pid">主体 ID</label>
-    <input id="pid" name="personal_id" autocomplete="off" placeholder="例如 per_xxxxxxxxxxxx" required>
-    <label for="code">激活码</label>
-    <input id="code" name="code" autocomplete="off" placeholder="管理员发给你的一次性激活码" required>
+    <label for="contact">账号（手机号 / 邮箱）</label>
+    <input id="contact" name="contact" autocomplete="off" placeholder="注册时填的联系方式" required>
+    <label for="password">密码</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" placeholder="登录密码" required>
     <button id="submit" type="submit">登录</button>
   </form>
 
@@ -79,17 +79,13 @@
 <footer>© 2026 星枢 DUBHE HUB ｜ <a href="index.html">官网</a></footer>
 
 <script>
-// 登录页：POST /api/v1/personals/session（CORS 白名单已含 tianshu.ink）
+// 登录页：POST /api/v1/personals/login（账号密码；CORS 白名单已含 tianshu.ink）
 // 成功把会话落 localStorage，跳个人面板 panel.html
 var API_BASE = "https://api.tianshu.ink";
 
 var ERR_TEXT = {
-  PERSONAL_NOT_FOUND: "主体 ID 不存在（核对注册时记下的 ID）",
-  CODE_INVALID: "激活码无效（找管理员重新发）",
-  CODE_USED: "激活码已用过（一次性，找管理员要新的）",
-  CODE_EXPIRED: "激活码已过期（10 分钟有效，找管理员要新的）",
-  CODE_NOT_YOURS: "激活码不是发给你的",
-  PERSONAL_DISABLED: "该账号已停用，如有疑问点注册页申诉入口",
+  INVALID_CREDENTIALS: "账号或密码不对（还没审核通过也登录不了，稍等管理员审核）",
+  MISSING_FIELDS: "账号和密码都要填",
   RATE_LIMITED: "操作太频繁，稍等几分钟再试",
 };
 
@@ -105,21 +101,20 @@ document.getElementById("loginForm").addEventListener("submit", function (ev) {
   var msg = document.getElementById("msg");
   msg.className = "msg"; msg.innerHTML = "";
   btn.disabled = true; btn.textContent = "登录中…";
-  fetch(API_BASE + "/api/v1/personals/session", {
+  fetch(API_BASE + "/api/v1/personals/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      personal_id: document.getElementById("pid").value.trim(),
-      code: document.getElementById("code").value.trim(),
+      contact: document.getElementById("contact").value.trim(),
+      password: document.getElementById("password").value,
     }),
   }).then(function (r) {
     return r.json().then(function (d) { return { ok: r.ok, d: d }; });
   }).then(function (res) {
     btn.disabled = false; btn.textContent = "登录";
     if (res.ok && res.d && res.d.token) {
-      // 后端返回 {token, session_id, expires_at}（无 personal_id，用表单输入值）
       localStorage.setItem("sh_token", res.d.token);
-      localStorage.setItem("sh_personal_id", document.getElementById("pid").value.trim());
+      localStorage.setItem("sh_contact", document.getElementById("contact").value.trim());
       localStorage.setItem("sh_expires_at", res.d.expires_at || "");
       location.replace("panel.html");
     } else {
