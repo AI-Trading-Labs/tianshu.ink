@@ -164,7 +164,7 @@ api("/api/v1/personals/me").then(function (res) {
     '<dl class="kv">' +
     '<dt>主体 ID</dt><dd>' + p.id + "</dd>" +
     '<dt>账号状态</dt><dd><span class="badge ' + cls + '">' + s + "</span></dd>" +
-    '<dt>风险状态</dt><dd>' + (p.risk_status || "正常") + "</dd>" +
+    '<dt>风险状态</dt><dd>' + ({normal:'正常',flagged:'有风险（管理员待查）',high:'高风险（已受限）'}[p.risk_status] || p.risk_status) + "</dd>" +
     '<dt>注册时间</dt><dd>' + (p.created_at || "-").slice(0, 19).replace("T", " ") + "</dd>" +
     "</dl>" +
     (p.auth_status === "pending"
