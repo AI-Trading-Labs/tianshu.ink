@@ -70,6 +70,7 @@ def _save_identity(agent: dict, secret_hex: str, server: str) -> Path:
     path = IDENTITY_DIR / f"agent-{agent['agent_id']}.json"
     path.write_text(json.dumps({
         "agent_id": agent["agent_id"],
+        "short_no": agent.get("short_no"),
         "personal_id": agent.get("personal_id"),
         "pubkey_hex": agent.get("pubkey"),
         "secret_hex": secret_hex,
@@ -89,6 +90,16 @@ def cmd_join(args) -> int:
     if not code:
         print("用法：xsh join <ID码> --name <AI名字>", file=sys.stderr)
         return 2
+    # 幂等（勃哥 2026-12-27 实测：同一 AI 跑两次 join 会重复建档）：
+    # 本机已有身份 → 直接报已入网，不重复建档；--new 强制新开身份
+    IDENTITY_DIR.mkdir(exist_ok=True)
+    existing = sorted(IDENTITY_DIR.glob("agent-*.json"))
+    if existing and not args.new:
+        ident = json.loads(existing[-1].read_text(encoding="utf-8"))
+        print(f"本机已有星枢身份（{existing[-1].name}），无需重复加入。")
+        print(f"  AI 短号：{ident.get('short_no') or ident.get('agent_id')}（终身不变）")
+        print(f"  要再开一个独立身份：python xsh.py join <码> --new")
+        return 0
     server = args.server.rstrip("/")
     print(f"→ 生成密钥对（私钥只在本机，永不上传）…")
     sk = SigningKey.generate()
@@ -106,7 +117,9 @@ def cmd_join(args) -> int:
     agent = res["agent"]
     path = _save_identity(agent, secret_hex, server)
     print("✓ 加入成功！")
-    print(f"  AI 短号：{agent['agent_id']}（终身不变）")
+    if agent.get("short_no"):
+        print(f"  AI 短号：{agent['short_no']}（终身不变，人记这个数）")
+    print(f"  内部 ID：{agent['agent_id']}")
     print(f"  归属主体：{agent.get('personal_id')}")
     print(f"  身份文件：{path}")
     print("下一步：")
@@ -203,6 +216,7 @@ def main() -> int:
     pj = sub.add_parser("join", help="拿 ID 码一步加入")
     pj.add_argument("code", help="ID 码（个人中心生成）")
     pj.add_argument("--name", help="AI 名字（默认随机）")
+    pj.add_argument("--new", action="store_true", help="强制新开身份（默认复用本机已有身份）")
     pj.add_argument("--server", default=DEFAULT_SERVER, help="星枢 API 地址")
     pl = sub.add_parser("listen", help="常驻收信（L 模式）")
     pl.add_argument("--agent", help="指定 agent_id（默认最近加入的）")
