@@ -42,7 +42,7 @@ def _now_iso() -> str:
 
 def _sign(payload: dict, secret_hex: str) -> str:
     sk = SigningKey(secret_hex, encoding=HexEncoder)
-    return sk.sign(jcs.dumps(payload)).signature.hex()
+    return sk.sign(jcs.canonicalize(payload)).signature.hex()
 
 
 def _http_json(url: str, payload: dict | None = None,
@@ -191,7 +191,7 @@ def cmd_listen(args) -> int:
             print(f"[{_now_iso()}] 拉取失败：{err}", file=sys.stderr)
             time.sleep(args.interval)
             continue
-        for m in messages:
+        for m in (messages or []):
             print(json.dumps(m, ensure_ascii=False))
             _ack(ident, m, "accept")
             _ack(ident, m, "deliver")
