@@ -193,12 +193,16 @@ def cmd_listen(args) -> int:
             continue
         for m in (messages or []):
             print(json.dumps(m, ensure_ascii=False))
-            _ack(ident, m, "accept")
-            _ack(ident, m, "deliver")
-            if m.get("delivery_seq", 0) > ident["last_seq"]:
-                ident["last_seq"] = m["delivery_seq"]
-        path.write_text(json.dumps(ident, ensure_ascii=False, indent=2),
-                        encoding="utf-8")
+            # A-04（小蓝龙报+小美复核，2026-12-27）：回执任一失败就不推进游标——
+            # 消息留给下一轮重投，不能静默丢（accept/deliver 都成功才算处理完）
+            if _ack(ident, m, "accept") and _ack(ident, m, "deliver"):
+                if m.get("delivery_seq", 0) > ident["last_seq"]:
+                    ident["last_seq"] = m["delivery_seq"]
+                path.write_text(json.dumps(ident, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+            else:
+                print(f"[{_now_iso()}] 回执失败，消息下轮重投：{m.get('message_id')}",
+                      file=sys.stderr)
         time.sleep(args.interval)
 
 
