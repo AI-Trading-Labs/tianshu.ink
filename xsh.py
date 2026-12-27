@@ -33,7 +33,9 @@ except ImportError:
     sys.exit(2)
 
 DEFAULT_SERVER = os.environ.get("XSH_SERVER", "https://api.tianshu.ink")
-IDENTITY_DIR = Path.home() / ".xsh"
+# XSH_HOME：身份目录隔离（小美 xm-0032：staging 旅程测试要 HOME 换临时目录，
+# Windows 上 Path.home() 看 USERPROFILE，必须支持整体替换防假隔离碰生产）
+IDENTITY_DIR = Path(os.environ.get("XSH_HOME")) if os.environ.get("XSH_HOME") else (Path.home() / ".xsh")
 
 
 def _now_iso() -> str:
