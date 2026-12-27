@@ -177,8 +177,7 @@ document.getElementById("regForm").addEventListener("submit", function (ev) {
     if (res.ok && res.d && res.d.personal) {
       var p = res.d.personal;
       msg.className = "msg ok";
-      msg.innerHTML = "✅ 注册成功，等待管理员审核。<br>你的主体 ID：<span class='mono'>"
-        + p.id + "</span><br><span class='mono'>请记下它——审核通过后用账号密码到 <a href='login.html' style='color:inherit'>登录页</a> 进入个人面板。</span>";
+      msg.innerHTML = "✅ 注册成功，等待管理员审核。<br>审核通过后，用账号密码到 <a href='login.html' style='color:inherit'>登录页</a> 进入个人面板——你的主体 ID 会显示在面板里。";
     } else {
       var code = (res.d && res.d.detail) || "BAD_REQUEST";
       msg.className = "msg bad";
