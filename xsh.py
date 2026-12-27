@@ -191,6 +191,37 @@ def _dlq_path() -> Path:
     return IDENTITY_DIR / "dlq.jsonl"
 
 
+def _acquire_lock(agent_id: str) -> Path:
+    """单实例锁（小蓝龙终审 A-2/A-3）：锁文件写 pid，同 agent 第二实例拒启。
+
+    pid 已死（崩溃残留）则接管；退出时调用方删锁文件。
+    """
+    IDENTITY_DIR.mkdir(exist_ok=True)
+    lock = IDENTITY_DIR / f"{agent_id}.lock"
+    try:
+        fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        return lock
+    except FileExistsError:
+        try:
+            old_pid = int(lock.read_text(encoding="utf-8").strip() or "0")
+        except Exception:
+            old_pid = 0
+        alive = False
+        if old_pid:
+            try:
+                os.kill(old_pid, 0)
+                alive = True
+            except OSError:
+                alive = False
+        if alive:
+            raise SystemExit(
+                f"已有实例在跑（pid {old_pid}）——同一 AI 只允许一个 listen/replay。")
+        lock.unlink(missing_ok=True)          # 崩溃残留：接管
+        return _acquire_lock(agent_id)
+
+
 _TMP_SEQ = 0
 
 
@@ -202,7 +233,12 @@ def _atomic_write(path: Path, text: str) -> None:
     data = text.encode("utf-8")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, 0o600)   # 0600 从创建起
     try:
-        os.write(fd, data)
+        off = 0
+        while off < len(data):                # 短写循环（小蓝龙终审 B）
+            n = os.write(fd, data[off:])
+            if n <= 0:
+                raise RuntimeError("写入中断")
+            off += n
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -272,8 +308,10 @@ def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
               f"下轮重投：{mid}", file=sys.stderr)
         return ident, pending_fails, True      # 游标不越条，下轮重试
     except Exception as exc:
-        fails = pending_fails.get(mid, 0) + 1
-        pending_fails[mid] = fails
+        rec = pending_fails.get(mid) or {"n": 0}
+        rec = {"n": rec["n"] + 1, "last_error": str(exc),
+               "first_failed_at": rec.get("first_failed_at") or _now_iso()}
+        pending_fails[mid] = rec
         save_fails(pending_fails)
         print(f"[{_now_iso()}] 回执异常（{fails}/{MAX_ACK_ATTEMPTS}）：{exc}",
               file=sys.stderr)
@@ -293,6 +331,18 @@ def cmd_listen(args) -> int:
     if args.server:
         ident["server"] = args.server.rstrip("/")
     print(f"星枢监听中：{ident['agent_id']}（L 模式，{args.interval}s 轮询，Ctrl+C 退出）")
+    lock = _acquire_lock(ident["agent_id"])     # A-2/B-3：单实例锁
+    try:
+        _listen_loop(ident, path, args)
+    finally:
+        try:
+            lock.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return 0
+
+
+def _listen_loop(ident: dict, path: Path, args) -> None:
     # A-1（小蓝龙）：失败计数持久化——进程重启不清零，毒丸不会永不进死信
     fails_path = IDENTITY_DIR / f"failures-{ident['agent_id']}.json"
 
@@ -330,6 +380,17 @@ def cmd_listen(args) -> int:
 def cmd_replay(args) -> int:
     """重投死信（A-1：按 --agent 过滤，可选单条 message_id；.done 逐条审计）。"""
     ident, _ = _load_identity(args.agent)
+    lock = _acquire_lock(ident["agent_id"])     # A-3：与 listen 互斥，防并发覆盖 DLQ
+    try:
+        return _replay_impl(ident, args)
+    finally:
+        try:
+            lock.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _replay_impl(ident: dict, args) -> int:
     dlq = _dlq_path()
     if not dlq.exists():
         print("无死信文件。")
@@ -343,7 +404,12 @@ def cmd_replay(args) -> int:
         try:
             entry = json.loads(line)
         except Exception:
-            remaining.append(line)
+            remaining.append(line)                 # 坏 JSON 保留不静默
+            continue
+        if not entry.get("agent_id"):
+            print(f"[{_now_iso()}] ⚠ 旧格式死信条目（无 agent_id）无法归属，跳过保留："
+                  f"{line[:80]}", file=sys.stderr)
+            remaining.append(line)                 # 旧格式：告警+保留（不能静默丢）
             continue
         if entry.get("agent_id") != ident["agent_id"]:
             remaining.append(line)                 # 别人的死信：不动
