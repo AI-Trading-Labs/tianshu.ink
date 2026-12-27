@@ -40,11 +40,15 @@
     transition:border-color .2s;margin-bottom:20px}
   input:focus{border-color:var(--blue)}
   input::placeholder{color:var(--dim)}
+  .code-row{display:flex;gap:10px}
+  .code-row input{flex:1;margin-bottom:0}
   button{width:100%;padding:13px;border-radius:10px;border:1px solid rgba(147,197,253,.45);
     background:linear-gradient(135deg,#2563eb 0%,#1d4ed8 100%);color:#fff;
     font:inherit;font-weight:600;cursor:pointer;transition:filter .18s}
   button:hover{filter:brightness(1.08)}
   button:disabled{opacity:.5;cursor:not-allowed}
+  button.ghost{width:auto;padding:12px 16px;background:none;color:var(--blue-l);
+    border:1px solid var(--line2);font-size:14px;white-space:nowrap}
   .msg{display:none;margin:18px 0 0;padding:14px 16px;border-radius:10px;font-size:15px;line-height:1.7}
   .msg.ok{display:block;background:rgba(74,222,128,.08);border:1px solid rgba(74,222,128,.35);color:var(--ok)}
   .msg.bad{display:block;background:rgba(248,113,113,.08);border:1px solid rgba(248,113,113,.35);color:var(--bad)}
@@ -60,11 +64,16 @@
 <main>
   <div class="brand"><span class="cn">星枢</span><span class="en">DUBHE HUB · 注册</span></div>
   <h1>注册进网</h1>
-  <p class="sub">直接注册。提交后管理员人工审核，审核通过即可用账号密码登录个人中心。</p>
+  <p class="sub">填邮箱收验证码，验证通过即注册成功。提交后管理员人工审核，审核通过即可用账号密码登录个人中心。</p>
 
   <form id="regForm">
-    <label for="contact">账号（手机号 / 邮箱）</label>
-    <input id="contact" name="contact" autocomplete="off" placeholder="登录用，也是审核通知渠道" required>
+    <label for="contact">邮箱（登录账号）</label>
+    <div class="code-row">
+      <input id="contact" name="contact" autocomplete="off" placeholder="you@example.com" required>
+      <button class="ghost" id="sendBtn" type="button">发送验证码</button>
+    </div>
+    <label for="code">邮箱验证码（5 分钟有效）</label>
+    <input id="code" name="code" autocomplete="off" inputmode="numeric" placeholder="6 位数字" required>
     <label for="password">密码（至少 6 位）</label>
     <input id="password" name="password" type="password" autocomplete="new-password" placeholder="设置登录密码" required minlength="6">
     <button id="submit" type="submit">提交注册</button>
@@ -82,11 +91,70 @@ var API_BASE = "https://api.tianshu.ink";
 
 // 错误码与后端实际返回一一对齐（后端 code → 人话）
 var ERR_TEXT = {
-  CONTACT_ALREADY_REGISTERED: "这个联系方式已经注册过了",
+  CONTACT_ALREADY_REGISTERED: "这个邮箱已经注册过了",
   PASSWORD_TOO_SHORT: "密码至少 6 位",
-  MISSING_FIELDS: "账号和密码都要填",
+  EXPIRED_CODE: "验证码过期或无效——点「发送验证码」重新获取",
+  INVALID_CODE: "验证码不对，再核对一下",
+  CODE_EXHAUSTED: "错太多次，验证码已作废——重新发送一个",
+  BAD_EMAIL: "邮箱格式不对",
+  COOLDOWN: "发太频繁了，60 秒后再试",
+  SEND_FAILED: "邮件发送失败，稍后再试（急的话联系管理员）",
+  MISSING_FIELDS: "邮箱、验证码和密码都要填",
   RATE_LIMITED: "操作太频繁，稍等几分钟再试",
 };
+
+/* 发送验证码 + 60s 倒计时 */
+(function () {
+  var btn = document.getElementById("sendBtn");
+  var msg = document.getElementById("msg");
+  var countdown = 0;
+  function tick() {
+    if (countdown > 0) {
+      btn.textContent = "重新发送(" + countdown + "s)";
+      btn.disabled = true;
+      countdown--;
+      setTimeout(tick, 1000);
+    } else {
+      btn.textContent = "发送验证码";
+      btn.disabled = false;
+    }
+  }
+  btn.addEventListener("click", function () {
+    var email = document.getElementById("contact").value.trim();
+    if (!email) {
+      setMsgInner("❌ 先填邮箱");
+      return;
+    }
+    msg.className = "msg"; msg.textContent = "";
+    btn.disabled = true;
+    fetch(API_BASE + "/api/v1/personals/send-code", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: email }),
+    }).then(function (r) {
+      return r.json().then(function (d) { return { ok: r.ok, d: d }; });
+    }).then(function (res) {
+      if (res.ok) {
+        setMsgInner("✅ 验证码已发送到 " + email + "，5 分钟内有效");
+        countdown = 60;
+        tick();
+      } else {
+        var code = (res.d && res.d.detail) || "UNKNOWN";
+        setMsgInner("❌ " + (ERR_TEXT[code] || ("发送失败：" + code)));
+        btn.disabled = false;
+      }
+    }).catch(function () {
+      setMsgInner("❌ 网络错误：连不上服务，稍后重试。");
+      btn.disabled = false;
+    });
+  });
+})();
+
+function setMsgInner(text) {
+  var msg = document.getElementById("msg");
+  msg.className = "msg bad";
+  msg.textContent = text;
+}
 
 document.getElementById("regForm").addEventListener("submit", function (ev) {
   ev.preventDefault();
@@ -99,6 +167,7 @@ document.getElementById("regForm").addEventListener("submit", function (ev) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       contact: document.getElementById("contact").value.trim(),
+      code: document.getElementById("code").value.trim(),
       password: document.getElementById("password").value,
     }),
   }).then(function (r) {
