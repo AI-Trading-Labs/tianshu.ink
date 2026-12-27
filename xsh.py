@@ -41,7 +41,9 @@ def _now_iso() -> str:
 
 
 def _sign(payload: dict, secret_hex: str) -> str:
-    sk = SigningKey(secret_hex, encoding=HexEncoder)
+    # 构造器参数名是 encoder（不是 encoding；关键字写错直接 TypeError）——
+    # 与服务端 core/crypto.py:85 位置传参同口径
+    sk = SigningKey(secret_hex, encoder=HexEncoder)
     return sk.sign(jcs.canonicalize(payload)).signature.hex()
 
 
@@ -175,11 +177,39 @@ def _ack(ident: dict, message: dict, action: str) -> bool:
     return status == 200
 
 
+MAX_ACK_ATTEMPTS = 3      # B-02（小蓝龙）：同一消息回执重试上限，超了落死信（不静默）
+DLQ_FILE = IDENTITY_DIR / "dlq.jsonl"
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """B-03（小蓝龙）：临时文件+fsync+os.replace 原子落盘，读回校验。"""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    with open(tmp, "rb") as f:
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    if path.read_text(encoding="utf-8") != text:
+        raise RuntimeError(f"身份文件落盘校验失败：{path}")
+
+
+def _save_ident(ident: dict, path: Path) -> None:
+    _atomic_write(path, json.dumps(ident, ensure_ascii=False, indent=2))
+
+
+def _dlq_append(m: dict, reason: str) -> None:
+    """死信落盘（JSONL，每行一条）；不静默丢，replay 子命令可重投。"""
+    IDENTITY_DIR.mkdir(exist_ok=True)
+    with open(DLQ_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": _now_iso(), "reason": reason, "message": m},
+                           ensure_ascii=False) + "\n")
+
+
 def cmd_listen(args) -> int:
     ident, path = _load_identity(args.agent)
     if args.server:
         ident["server"] = args.server.rstrip("/")
     print(f"星枢监听中：{ident['agent_id']}（L 模式，{args.interval}s 轮询，Ctrl+C 退出）")
+    pending_fails = {}      # message_id → 失败次数（B-02 尝试计数）
     while True:
         try:
             messages, err = _pull(ident)
@@ -194,29 +224,76 @@ def cmd_listen(args) -> int:
         for m in (messages or []):
             print(json.dumps(m, ensure_ascii=False))
             seq = m.get("delivery_seq", 0)
+            mid = m.get("message_id", "?")
             if seq <= ident["last_seq"]:
                 continue                      # 已处理过（断线续传重复投递）
             if m.get("receiver") != ident["agent_id"]:
                 # 群会话里别人的消息：不 ack，但游标可推进（不阻塞自己的消息）
                 ident["last_seq"] = seq
-                path.write_text(json.dumps(ident, ensure_ascii=False, indent=2),
-                                encoding="utf-8")
+                _save_ident(ident, path)
                 continue
-            # A-04（小蓝龙方案，2026-12-27）：本接收者消息 try/except 双回执，
-            # 服务端已幂等（重复 accept/deliver 返回 200）——任一瞬时失败即停止，
-            # 游标不越过本条，下轮重投重试
+            # A-04/B-02（小蓝龙方案，2026-12-27）：本接收者消息双回执（服务端幂等），
+            # 瞬时失败计数重试；超 MAX_ACK_ATTEMPTS 落死信+告警+越过游标（有持久记录不静默）
             try:
-                if not _ack(ident, m, "accept") or not _ack(ident, m, "deliver"):
-                    print(f"[{_now_iso()}] 回执失败，下轮重投：{m.get('message_id')}",
-                          file=sys.stderr)
-                    break
-                ident["last_seq"] = seq
-                path.write_text(json.dumps(ident, ensure_ascii=False, indent=2),
-                                encoding="utf-8")
+                if _ack(ident, m, "accept") and _ack(ident, m, "deliver"):
+                    pending_fails.pop(mid, None)
+                    ident["last_seq"] = seq
+                    _save_ident(ident, path)
+                    continue
+                fails = pending_fails.get(mid, 0) + 1
+                if fails >= MAX_ACK_ATTEMPTS:
+                    _dlq_append(m, "ack 重试耗尽")
+                    print(f"[{_now_iso()}] ⚠ 消息回执重试耗尽，已入死信：{mid}"
+                          f"（{DLQ_FILE}，可 xsh replay 重投）", file=sys.stderr)
+                    pending_fails.pop(mid, None)
+                    ident["last_seq"] = seq
+                    _save_ident(ident, path)
+                    continue
+                pending_fails[mid] = fails
+                print(f"[{_now_iso()}] 回执失败（{fails}/{MAX_ACK_ATTEMPTS}），"
+                      f"下轮重投：{mid}", file=sys.stderr)
+                break                         # 游标不越条，下轮重试
             except Exception as exc:
-                print(f"[{_now_iso()}] 回执异常，下轮重投：{exc}", file=sys.stderr)
+                fails = pending_fails.get(mid, 0) + 1
+                pending_fails[mid] = fails
+                print(f"[{_now_iso()}] 回执异常（{fails}/{MAX_ACK_ATTEMPTS}）：{exc}",
+                      file=sys.stderr)
+                if fails >= MAX_ACK_ATTEMPTS:
+                    _dlq_append(m, f"回执异常耗尽：{exc}")
+                    print(f"[{_now_iso()}] ⚠ 已入死信：{mid}", file=sys.stderr)
+                    ident["last_seq"] = seq
+                    _save_ident(ident, path)
+                    continue
                 break
         time.sleep(args.interval)
+
+
+def cmd_replay(args) -> int:
+    """重投死信：逐条读 dlq.jsonl，重试 accept+deliver；成功行移到 dlq.done。"""
+    ident, _ = _load_identity(args.agent)
+    if not DLQ_FILE.exists():
+        print("无死信文件。")
+        return 0
+    done = []
+    ok = 0
+    for line in DLQ_FILE.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            m = json.loads(line)["message"]
+            if _ack(ident, m, "accept") and _ack(ident, m, "deliver"):
+                ok += 1
+            else:
+                done.append(line)
+        except Exception:
+            done.append(line)
+    if ok:
+        with open(DLQ_FILE.with_suffix(".done"), "a", encoding="utf-8") as f:
+            f.write(f"# replayed {ok} at {_now_iso()}\n")
+    DLQ_FILE.write_text("\n".join(done) + ("\n" if done else ""),
+                        encoding="utf-8")
+    print(f"重投成功 {ok} 条，剩余 {len(done)} 条。")
+    return 0
 
 
 def cmd_whoami(args) -> int:
@@ -241,11 +318,15 @@ def main() -> int:
     pl.add_argument("--server", default=None, help="覆盖身份文件里的 server")
     pw = sub.add_parser("whoami", help="查看本机身份")
     pw.add_argument("--agent", help="指定 agent_id")
+    pr = sub.add_parser("replay", help="重投死信队列（dlq.jsonl）")
+    pr.add_argument("--agent", help="指定 agent_id（默认最近加入的）")
     args = parser.parse_args()
     if args.cmd == "join":
         return cmd_join(args)
     if args.cmd == "listen":
         return cmd_listen(args)
+    if args.cmd == "replay":
+        return cmd_replay(args)
     return cmd_whoami(args)
 
 
