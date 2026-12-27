@@ -180,6 +180,9 @@ def _ack(ident: dict, message: dict, action: str) -> bool:
     return status == 200
 
 
+# O_BINARY 仅 Windows 有（小蓝龙终审 A：POSIX 直用 O_BINARY 必崩）——条件取 0
+O_BINARY = getattr(os, "O_BINARY", 0)
+
 MAX_ACK_ATTEMPTS = 3      # B-02（小蓝龙）：同一消息回执重试上限，超了落死信（不静默）
 
 
@@ -197,7 +200,7 @@ def _atomic_write(path: Path, text: str) -> None:
     _TMP_SEQ += 1
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{_TMP_SEQ}.tmp")
     data = text.encode("utf-8")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_BINARY, 0o600)   # 0600 从创建起
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, 0o600)   # 0600 从创建起
     try:
         os.write(fd, data)
         os.fsync(fd)
@@ -218,7 +221,7 @@ def _dlq_append(ident: dict, m: dict, reason: str) -> None:
     A-2（小蓝龙）：0600 + fsync；O_BINARY 防 Windows \n→\r\n（xm-0039 P0）。
     """
     IDENTITY_DIR.mkdir(exist_ok=True)
-    fd = os.open(_dlq_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_BINARY, 0o600)
+    fd = os.open(_dlq_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_BINARY, 0o600)
     try:
         os.write(fd, (json.dumps({"ts": _now_iso(), "agent_id": ident["agent_id"],
                                   "reason": reason, "message": m},
@@ -361,7 +364,7 @@ def cmd_replay(args) -> int:
         except Exception:
             remaining.append(line)
     if done_lines:
-        fd = os.open(dlq.with_suffix(".done"), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_BINARY, 0o600)
+        fd = os.open(dlq.with_suffix(".done"), os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_BINARY, 0o600)
         try:
             os.write(fd, ("\n".join(done_lines) + "\n").encode("utf-8"))
             os.fsync(fd)
