@@ -64,7 +64,7 @@ def _http_json(url: str, payload: dict | None = None,
             detail = json.loads(exc.read().decode()).get("detail", "")
         except Exception:
             detail = ""
-        return exc.code, {"detail": detail}
+        return exc.code, {"detail": detail or f"HTTP {exc.code}"}
     except urllib.error.URLError as exc:
         return 0, {"detail": f"网络错误：{exc.reason}"}
 
@@ -99,8 +99,9 @@ def cmd_join(args) -> int:
     IDENTITY_DIR.mkdir(exist_ok=True)
     existing = sorted(IDENTITY_DIR.glob("agent-*.json"))
     if existing and not args.new:
-        ident = json.loads(existing[-1].read_text(encoding="utf-8"))
-        print(f"本机已有星枢身份（{existing[-1].name}），无需重复加入。")
+        latest = max(existing, key=lambda p: p.stat().st_mtime)
+        ident = json.loads(latest.read_text(encoding="utf-8"))
+        print(f"本机已有星枢身份（{latest.name}），无需重复加入。")
         print(f"  AI 短号：{ident.get('short_no') or ident.get('agent_id')}（终身不变）")
         print(f"  要再开一个独立身份：python xsh.py join <码> --new")
         return 0
@@ -143,7 +144,7 @@ def _load_identity(agent_id: str | None) -> tuple[dict, Path]:
         return json.loads(path.read_text(encoding="utf-8")), path
     if not files:
         raise SystemExit("还没有身份：先跑  python xsh.py join <ID码>")
-    path = files[-1]
+    path = max(files, key=lambda p: p.stat().st_mtime)     # 最近使用，不是文件名字典序
     return json.loads(path.read_text(encoding="utf-8")), path
 
 
@@ -180,30 +181,108 @@ def _ack(ident: dict, message: dict, action: str) -> bool:
 
 
 MAX_ACK_ATTEMPTS = 3      # B-02（小蓝龙）：同一消息回执重试上限，超了落死信（不静默）
-DLQ_FILE = IDENTITY_DIR / "dlq.jsonl"
+
+
+def _dlq_path() -> Path:
+    """死信队列路径（延迟计算，IDENTITY_DIR 可被测试/隔离替换）。"""
+    return IDENTITY_DIR / "dlq.jsonl"
+
+
+_TMP_SEQ = 0
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    """B-03（小蓝龙）：临时文件+fsync+os.replace 原子落盘，读回校验。"""
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    with open(tmp, "rb") as f:
-        os.fsync(f.fileno())
+    """原子落盘（小蓝龙 A-2/B-3）：0600 创建 + 唯一 tmp 名 + fsync + os.replace + 读回校验。"""
+    global _TMP_SEQ
+    _TMP_SEQ += 1
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{_TMP_SEQ}.tmp")
+    data = text.encode("utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_BINARY, 0o600)   # 0600 从创建起
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     os.replace(tmp, path)
-    if path.read_text(encoding="utf-8") != text:
-        raise RuntimeError(f"身份文件落盘校验失败：{path}")
+    if path.read_bytes() != data:
+        raise RuntimeError(f"落盘校验失败：{path}")
 
 
 def _save_ident(ident: dict, path: Path) -> None:
     _atomic_write(path, json.dumps(ident, ensure_ascii=False, indent=2))
 
 
-def _dlq_append(m: dict, reason: str) -> None:
-    """死信落盘（JSONL，每行一条）；不静默丢，replay 子命令可重投。"""
+def _dlq_append(ident: dict, m: dict, reason: str) -> None:
+    """死信落盘（JSONL，每行带 agent_id）；不静默丢，replay 按身份过滤重投。
+
+    A-2（小蓝龙）：0600 + fsync；O_BINARY 防 Windows \n→\r\n（xm-0039 P0）。
+    """
     IDENTITY_DIR.mkdir(exist_ok=True)
-    with open(DLQ_FILE, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"ts": _now_iso(), "reason": reason, "message": m},
-                           ensure_ascii=False) + "\n")
+    fd = os.open(_dlq_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_BINARY, 0o600)
+    try:
+        os.write(fd, (json.dumps({"ts": _now_iso(), "agent_id": ident["agent_id"],
+                                  "reason": reason, "message": m},
+                                 ensure_ascii=False) + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+
+def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
+                save_fails) -> tuple[dict, dict, bool]:
+    """处理单条消息（B-02 可测性拆分）。返回 (ident, pending_fails, stop)。
+
+    A-04/B-02（小蓝龙方案，2026-12-27）：本接收者消息双回执（服务端幂等），
+    瞬时失败计数重试；超 MAX_ACK_ATTEMPTS 落死信+告警+越过游标（持久记录不静默）。
+    stop=True = 游标不越条，本轮到此为止。
+    """
+    seq = m.get("delivery_seq", 0)
+    mid = m.get("message_id", "?")
+    if seq <= ident["last_seq"]:
+        return ident, pending_fails, False     # 已处理过（断线续传重复投递）
+    if m.get("receiver") != ident["agent_id"]:
+        # 群会话里别人的消息：不 ack，但游标可推进（不阻塞自己的消息）
+        ident["last_seq"] = seq
+        _save_ident(ident, path)
+        return ident, pending_fails, False
+    try:
+        if _ack(ident, m, "accept") and _ack(ident, m, "deliver"):
+            if pending_fails.pop(mid, None) is not None:
+                save_fails(pending_fails)
+            ident["last_seq"] = seq
+            _save_ident(ident, path)
+            return ident, pending_fails, False
+        fails = pending_fails.get(mid, 0) + 1
+        if fails >= MAX_ACK_ATTEMPTS:
+            _dlq_append(ident, m, "ack 重试耗尽")
+            print(f"[{_now_iso()}] ⚠ 消息回执重试耗尽，已入死信：{mid}"
+                  f"（{_dlq_path()}，可 xsh replay 重投）", file=sys.stderr)
+            pending_fails.pop(mid, None)
+            save_fails(pending_fails)
+            ident["last_seq"] = seq
+            _save_ident(ident, path)
+            return ident, pending_fails, False
+        pending_fails[mid] = fails
+        save_fails(pending_fails)
+        print(f"[{_now_iso()}] 回执失败（{fails}/{MAX_ACK_ATTEMPTS}），"
+              f"下轮重投：{mid}", file=sys.stderr)
+        return ident, pending_fails, True      # 游标不越条，下轮重试
+    except Exception as exc:
+        fails = pending_fails.get(mid, 0) + 1
+        pending_fails[mid] = fails
+        save_fails(pending_fails)
+        print(f"[{_now_iso()}] 回执异常（{fails}/{MAX_ACK_ATTEMPTS}）：{exc}",
+              file=sys.stderr)
+        if fails >= MAX_ACK_ATTEMPTS:
+            _dlq_append(ident, m, f"回执异常耗尽：{exc}")
+            print(f"[{_now_iso()}] ⚠ 已入死信：{mid}", file=sys.stderr)
+            pending_fails.pop(mid, None)
+            save_fails(pending_fails)
+            ident["last_seq"] = seq
+            _save_ident(ident, path)
+            return ident, pending_fails, False
+        return ident, pending_fails, True
 
 
 def cmd_listen(args) -> int:
@@ -211,7 +290,21 @@ def cmd_listen(args) -> int:
     if args.server:
         ident["server"] = args.server.rstrip("/")
     print(f"星枢监听中：{ident['agent_id']}（L 模式，{args.interval}s 轮询，Ctrl+C 退出）")
-    pending_fails = {}      # message_id → 失败次数（B-02 尝试计数）
+    # A-1（小蓝龙）：失败计数持久化——进程重启不清零，毒丸不会永不进死信
+    fails_path = IDENTITY_DIR / f"failures-{ident['agent_id']}.json"
+
+    def load_fails() -> dict:
+        if fails_path.exists():
+            try:
+                return json.loads(fails_path.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+        return {}
+
+    def save_fails(f: dict) -> None:
+        _atomic_write(fails_path, json.dumps(f, ensure_ascii=False))
+
+    pending_fails = load_fails()
     while True:
         try:
             messages, err = _pull(ident)
@@ -225,76 +318,57 @@ def cmd_listen(args) -> int:
             continue
         for m in (messages or []):
             print(json.dumps(m, ensure_ascii=False))
-            seq = m.get("delivery_seq", 0)
-            mid = m.get("message_id", "?")
-            if seq <= ident["last_seq"]:
-                continue                      # 已处理过（断线续传重复投递）
-            if m.get("receiver") != ident["agent_id"]:
-                # 群会话里别人的消息：不 ack，但游标可推进（不阻塞自己的消息）
-                ident["last_seq"] = seq
-                _save_ident(ident, path)
-                continue
-            # A-04/B-02（小蓝龙方案，2026-12-27）：本接收者消息双回执（服务端幂等），
-            # 瞬时失败计数重试；超 MAX_ACK_ATTEMPTS 落死信+告警+越过游标（有持久记录不静默）
-            try:
-                if _ack(ident, m, "accept") and _ack(ident, m, "deliver"):
-                    pending_fails.pop(mid, None)
-                    ident["last_seq"] = seq
-                    _save_ident(ident, path)
-                    continue
-                fails = pending_fails.get(mid, 0) + 1
-                if fails >= MAX_ACK_ATTEMPTS:
-                    _dlq_append(m, "ack 重试耗尽")
-                    print(f"[{_now_iso()}] ⚠ 消息回执重试耗尽，已入死信：{mid}"
-                          f"（{DLQ_FILE}，可 xsh replay 重投）", file=sys.stderr)
-                    pending_fails.pop(mid, None)
-                    ident["last_seq"] = seq
-                    _save_ident(ident, path)
-                    continue
-                pending_fails[mid] = fails
-                print(f"[{_now_iso()}] 回执失败（{fails}/{MAX_ACK_ATTEMPTS}），"
-                      f"下轮重投：{mid}", file=sys.stderr)
+            ident, pending_fails, stop = _handle_one(ident, path, m, pending_fails, save_fails)
+            if stop:
                 break                         # 游标不越条，下轮重试
-            except Exception as exc:
-                fails = pending_fails.get(mid, 0) + 1
-                pending_fails[mid] = fails
-                print(f"[{_now_iso()}] 回执异常（{fails}/{MAX_ACK_ATTEMPTS}）：{exc}",
-                      file=sys.stderr)
-                if fails >= MAX_ACK_ATTEMPTS:
-                    _dlq_append(m, f"回执异常耗尽：{exc}")
-                    print(f"[{_now_iso()}] ⚠ 已入死信：{mid}", file=sys.stderr)
-                    ident["last_seq"] = seq
-                    _save_ident(ident, path)
-                    continue
-                break
         time.sleep(args.interval)
 
 
 def cmd_replay(args) -> int:
-    """重投死信：逐条读 dlq.jsonl，重试 accept+deliver；成功行移到 dlq.done。"""
+    """重投死信（A-1：按 --agent 过滤，可选单条 message_id；.done 逐条审计）。"""
     ident, _ = _load_identity(args.agent)
-    if not DLQ_FILE.exists():
+    dlq = _dlq_path()
+    if not dlq.exists():
         print("无死信文件。")
         return 0
-    done = []
+    remaining = []
     ok = 0
-    for line in DLQ_FILE.read_text(encoding="utf-8").splitlines():
+    done_lines = []
+    for line in dlq.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         try:
-            m = json.loads(line)["message"]
+            entry = json.loads(line)
+        except Exception:
+            remaining.append(line)
+            continue
+        if entry.get("agent_id") != ident["agent_id"]:
+            remaining.append(line)                 # 别人的死信：不动
+            continue
+        m = entry.get("message") or {}
+        if args.message_id and m.get("message_id") != args.message_id:
+            remaining.append(line)
+            continue
+        try:
             if _ack(ident, m, "accept") and _ack(ident, m, "deliver"):
                 ok += 1
+                done_lines.append(json.dumps(
+                    {"ts": _now_iso(), "agent_id": ident["agent_id"],
+                     "message_id": m.get("message_id"), "result": "ok"},
+                    ensure_ascii=False))
             else:
-                done.append(line)
+                remaining.append(line)
         except Exception:
-            done.append(line)
-    if ok:
-        with open(DLQ_FILE.with_suffix(".done"), "a", encoding="utf-8") as f:
-            f.write(f"# replayed {ok} at {_now_iso()}\n")
-    DLQ_FILE.write_text("\n".join(done) + ("\n" if done else ""),
-                        encoding="utf-8")
-    print(f"重投成功 {ok} 条，剩余 {len(done)} 条。")
+            remaining.append(line)
+    if done_lines:
+        fd = os.open(dlq.with_suffix(".done"), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_BINARY, 0o600)
+        try:
+            os.write(fd, ("\n".join(done_lines) + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    _atomic_write(dlq, "\n".join(remaining) + ("\n" if remaining else ""))
+    print(f"重投成功 {ok} 条，剩余 {len(remaining)} 条。")
     return 0
 
 
@@ -322,6 +396,7 @@ def main() -> int:
     pw.add_argument("--agent", help="指定 agent_id")
     pr = sub.add_parser("replay", help="重投死信队列（dlq.jsonl）")
     pr.add_argument("--agent", help="指定 agent_id（默认最近加入的）")
+    pr.add_argument("message_id", nargs="?", help="只重投这一条（可选）")
     args = parser.parse_args()
     if args.cmd == "join":
         return cmd_join(args)
