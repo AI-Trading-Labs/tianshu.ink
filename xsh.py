@@ -49,6 +49,9 @@ def _sign(payload: dict, secret_hex: str) -> str:
     return sk.sign(jcs.canonicalize(payload)).signature.hex()
 
 
+MAX_RESP_BYTES = 2 * 1024 * 1024   # xmu 新2：响应体上限 2MB，防恶意超大 JSON 撑爆内存
+
+
 def _http_json(url: str, payload: dict | None = None,
                headers: dict | None = None, timeout: float = 20.0):
     data = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
@@ -58,10 +61,16 @@ def _http_json(url: str, payload: dict | None = None,
         method="POST" if data is not None else "GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode())
+            raw = resp.read(MAX_RESP_BYTES + 1)
+            if len(raw) > MAX_RESP_BYTES:
+                return 0, {"detail": f"响应体超上限 {MAX_RESP_BYTES}B，已拒收"}
+            parsed = json.loads(raw.decode())
+            if not isinstance(parsed, dict):
+                return 0, {"detail": "响应 JSON 不是对象，已拒收"}
+            return resp.status, parsed
     except urllib.error.HTTPError as exc:
         try:
-            detail = json.loads(exc.read().decode()).get("detail", "")
+            detail = json.loads(exc.read(MAX_RESP_BYTES + 1).decode()).get("detail", "")
         except Exception:
             detail = ""
         return exc.code, {"detail": detail or f"HTTP {exc.code}"}
@@ -72,7 +81,8 @@ def _http_json(url: str, payload: dict | None = None,
 def _save_identity(agent: dict, secret_hex: str, server: str) -> Path:
     IDENTITY_DIR.mkdir(exist_ok=True)
     path = IDENTITY_DIR / f"agent-{agent['agent_id']}.json"
-    path.write_text(json.dumps({
+    # xmu 3：私钥文件必须原子写（write_text 崩溃留半截身份），权限从创建起收紧
+    _atomic_write(path, json.dumps({
         "agent_id": agent["agent_id"],
         "short_no": agent.get("short_no"),
         "personal_id": agent.get("personal_id"),
@@ -81,11 +91,7 @@ def _save_identity(agent: dict, secret_hex: str, server: str) -> Path:
         "server": server,
         "last_seq": 0,
         "created_at": _now_iso(),
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:  # Windows 忽略，Linux 收紧到本人可读写
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    }, ensure_ascii=False, indent=2))
     return path
 
 
@@ -163,7 +169,10 @@ def _pull(ident: dict, limit: int = 100):
     })
     if status != 200:
         return None, res.get("detail", status)
-    return res.get("messages", []), None
+    messages = res.get("messages", []) if isinstance(res, dict) else None
+    if not isinstance(messages, list):        # xmu 盲区：形状校验，非 list 拒绝
+        return None, f"messages 形状异常：{type(messages).__name__}"
+    return messages, None
 
 
 def _ack(ident: dict, message: dict, action: str) -> bool:
@@ -192,15 +201,22 @@ def _dlq_path() -> Path:
 
 
 def _acquire_lock(agent_id: str) -> Path:
-    """单实例锁（小蓝龙终审 A-2/A-3）：锁文件写 pid，同 agent 第二实例拒启。
+    """单实例锁（小蓝龙终审 A-2/A-3 + xmu 4 竞态修复）：锁文件写 pid，同 agent 第二实例拒启。
 
-    pid 已死（崩溃残留）则接管；退出时调用方删锁文件。
+    pid 已死（崩溃残留）则接管；接管用 rename 原子化（unlink+重建有竞态，
+    两进程同时接管会双拿锁），rename 成功者才获得重建权。
     """
     IDENTITY_DIR.mkdir(exist_ok=True)
     lock = IDENTITY_DIR / f"{agent_id}.lock"
     try:
         fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
-        os.write(fd, str(os.getpid()).encode())
+        data = str(os.getpid()).encode()
+        off = 0                            # 短写循环（_write_all 全站覆盖）
+        while off < len(data):
+            n = os.write(fd, data[off:])
+            if n <= 0:
+                raise RuntimeError("锁写入中断")
+            off += n
         os.close(fd)
         return lock
     except FileExistsError:
@@ -218,7 +234,12 @@ def _acquire_lock(agent_id: str) -> Path:
         if alive:
             raise SystemExit(
                 f"已有实例在跑（pid {old_pid}）——同一 AI 只允许一个 listen/replay。")
-        lock.unlink(missing_ok=True)          # 崩溃残留：接管
+        # 崩溃残留：rename 原子接管（只有一个进程能 rename 成功）
+        stale = lock.with_name(f"{lock.name}.stale-{_now_iso().replace(':', '-')}")
+        try:
+            lock.rename(stale)
+        except FileNotFoundError:
+            pass            # 别人已接管：落到下面的重试里再被 O_EXCL 挡住
         return _acquire_lock(agent_id)
 
 
@@ -255,17 +276,54 @@ def _dlq_append(ident: dict, m: dict, reason: str) -> None:
     """死信落盘（JSONL，每行带 agent_id）；不静默丢，replay 按身份过滤重投。
 
     A-2（小蓝龙）：0600 + fsync；O_BINARY 防 Windows \n→\r\n（xm-0039 P0）。
+    xmu 2：os.write 必须短写循环（磁盘满/截断时写一半=坏 JSON 永久毒丸）。
     """
     IDENTITY_DIR.mkdir(exist_ok=True)
     fd = os.open(_dlq_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_BINARY, 0o600)
     try:
-        os.write(fd, (json.dumps({"ts": _now_iso(), "agent_id": ident["agent_id"],
-                                  "reason": reason, "message": m},
-                                 ensure_ascii=False) + "\n").encode("utf-8"))
+        data = (json.dumps({"ts": _now_iso(), "agent_id": ident["agent_id"],
+                            "reason": reason, "message": m},
+                           ensure_ascii=False) + "\n").encode("utf-8")
+        off = 0
+        while off < len(data):
+            n = os.write(fd, data[off:])
+            if n <= 0:
+                raise RuntimeError("死信写入中断")
+            off += n
         os.fsync(fd)
     finally:
         os.close(fd)
 
+
+
+def _bump_fail(rec) -> dict:
+    """统一失败计数结构（xmu 1/B4 根修）：{n, first_failed_at, last_error}。
+
+    兼容旧格式：int → 迁移；非 dict → 重建。两条路径共用一个计数函数，
+    不再有 int/dict 混用和未赋值 NameError。
+    """
+    if not isinstance(rec, dict):
+        rec = {"n": 0} if isinstance(rec, int) else {}
+    return {"n": rec.get("n", 0) + 1,
+            "first_failed_at": rec.get("first_failed_at") or _now_iso(),
+            "last_error": rec.get("last_error") or "ack 未确认"}
+
+
+def _backoff_seconds(n: int) -> float:
+    """指数退避+抖动（xmu 新1）：1s 起步，上限 300s，±20% 抖动防惊群。"""
+    import random
+    return min(2 ** n, 300) * random.uniform(0.8, 1.2)
+
+
+def _retry_due(rec: dict) -> bool:
+    """未到退避时间不重试（xll C1 next_retry_at）。"""
+    due = rec.get("next_retry_at", "")
+    if not due:
+        return True
+    try:
+        return time.time() >= float(due)
+    except (TypeError, ValueError):
+        return True
 
 
 def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
@@ -276,7 +334,8 @@ def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
     瞬时失败计数重试；超 MAX_ACK_ATTEMPTS 落死信+告警+越过游标（持久记录不静默）。
     stop=True = 游标不越条，本轮到此为止。
     """
-    seq = m.get("delivery_seq", 0)
+    raw_seq = m.get("delivery_seq", 0)
+    seq = raw_seq if isinstance(raw_seq, int) else 0   # xmu 盲区：非 int 防御
     mid = m.get("message_id", "?")
     if seq <= ident["last_seq"]:
         return ident, pending_fails, False     # 已处理过（断线续传重复投递）
@@ -285,6 +344,8 @@ def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
         ident["last_seq"] = seq
         _save_ident(ident, path)
         return ident, pending_fails, False
+    if not _retry_due(pending_fails.get(mid, {})):
+        return ident, pending_fails, True       # 退避期内，游标不越条
     try:
         if _ack(ident, m, "accept") and _ack(ident, m, "deliver"):
             if pending_fails.pop(mid, None) is not None:
@@ -292,8 +353,9 @@ def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
             ident["last_seq"] = seq
             _save_ident(ident, path)
             return ident, pending_fails, False
-        fails = pending_fails.get(mid, 0) + 1
-        if fails >= MAX_ACK_ATTEMPTS:
+        rec = _bump_fail(pending_fails.get(mid))
+        rec["last_error"] = "ack 未确认"
+        if rec["n"] >= MAX_ACK_ATTEMPTS:
             _dlq_append(ident, m, "ack 重试耗尽")
             print(f"[{_now_iso()}] ⚠ 消息回执重试耗尽，已入死信：{mid}"
                   f"（{_dlq_path()}，可 xsh replay 重投）", file=sys.stderr)
@@ -302,20 +364,16 @@ def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
             ident["last_seq"] = seq
             _save_ident(ident, path)
             return ident, pending_fails, False
-        pending_fails[mid] = fails
-        save_fails(pending_fails)
-        print(f"[{_now_iso()}] 回执失败（{fails}/{MAX_ACK_ATTEMPTS}），"
-              f"下轮重投：{mid}", file=sys.stderr)
-        return ident, pending_fails, True      # 游标不越条，下轮重试
-    except Exception as exc:
-        rec = pending_fails.get(mid) or {"n": 0}
-        rec = {"n": rec["n"] + 1, "last_error": str(exc),
-               "first_failed_at": rec.get("first_failed_at") or _now_iso()}
+        rec["next_retry_at"] = time.time() + _backoff_seconds(rec["n"])
         pending_fails[mid] = rec
         save_fails(pending_fails)
-        print(f"[{_now_iso()}] 回执异常（{fails}/{MAX_ACK_ATTEMPTS}）：{exc}",
-              file=sys.stderr)
-        if fails >= MAX_ACK_ATTEMPTS:
+        print(f"[{_now_iso()}] 回执失败（{rec['n']}/{MAX_ACK_ATTEMPTS}），"
+              f"退避 {_backoff_seconds(rec['n']):.0f}s 后重投：{mid}", file=sys.stderr)
+        return ident, pending_fails, True      # 游标不越条，下轮重试
+    except Exception as exc:
+        rec = _bump_fail(pending_fails.get(mid))
+        rec["last_error"] = str(exc)
+        if rec["n"] >= MAX_ACK_ATTEMPTS:
             _dlq_append(ident, m, f"回执异常耗尽：{exc}")
             print(f"[{_now_iso()}] ⚠ 已入死信：{mid}", file=sys.stderr)
             pending_fails.pop(mid, None)
@@ -323,6 +381,11 @@ def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
             ident["last_seq"] = seq
             _save_ident(ident, path)
             return ident, pending_fails, False
+        rec["next_retry_at"] = time.time() + _backoff_seconds(rec["n"])
+        pending_fails[mid] = rec
+        save_fails(pending_fails)
+        print(f"[{_now_iso()}] 回执异常（{rec['n']}/{MAX_ACK_ATTEMPTS}）：{exc}",
+              file=sys.stderr)
         return ident, pending_fails, True
 
 
@@ -331,6 +394,8 @@ def cmd_listen(args) -> int:
     if args.server:
         ident["server"] = args.server.rstrip("/")
     print(f"星枢监听中：{ident['agent_id']}（L 模式，{args.interval}s 轮询，Ctrl+C 退出）")
+    print(f"短号：{ident.get('short_no') or '无'}；服务器：{ident['server']}；"
+          f"自 seq {ident.get('last_seq', 0)} 续传")    # 外测#7：启动即打印状态行
     lock = _acquire_lock(ident["agent_id"])     # A-2/B-3：单实例锁
     try:
         _listen_loop(ident, path, args)
@@ -349,8 +414,19 @@ def _listen_loop(ident: dict, path: Path, args) -> None:
     def load_fails() -> dict:
         if fails_path.exists():
             try:
-                return json.loads(fails_path.read_text(encoding="utf-8"))
-            except Exception:
+                loaded = json.loads(fails_path.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
+                    raise ValueError("failures 文件不是对象")
+                return loaded
+            except Exception as exc:
+                # xmu 盲区：文件损坏不能静默清零（毒丸计数重置=无限重试不进死信）
+                try:
+                    fails_path.rename(
+                        fails_path.with_name(f"{fails_path.name}.corrupt-{_now_iso().replace(':', '-')}"))
+                except OSError:
+                    pass
+                print(f"[{_now_iso()}] ⚠ failures 文件损坏，已改名留证，"
+                      f"计数重置（{exc}）", file=sys.stderr)
                 return {}
         return {}
 
@@ -358,17 +434,25 @@ def _listen_loop(ident: dict, path: Path, args) -> None:
         _atomic_write(fails_path, json.dumps(f, ensure_ascii=False))
 
     pending_fails = load_fails()
+    pull_backoff = 0          # xmu 新1：pull 失败退避（惊群防护），成功清零
     while True:
         try:
             messages, err = _pull(ident)
-        except Exception as exc:  # 网络抖动：打印后继续，不退出
-            print(f"[{_now_iso()}] 拉取异常：{exc}", file=sys.stderr)
-            time.sleep(args.interval)
+        except Exception as exc:  # 网络抖动：退避后继续，不退出
+            pull_backoff = min(pull_backoff + 1, 6)
+            wait = min(2 ** pull_backoff, 300)
+            print(f"[{_now_iso()}] 拉取异常：{exc}（退避 {wait}s 重试）",
+                  file=sys.stderr)
+            time.sleep(wait)
             continue
         if err:
-            print(f"[{_now_iso()}] 拉取失败：{err}", file=sys.stderr)
-            time.sleep(args.interval)
+            pull_backoff = min(pull_backoff + 1, 6)
+            wait = min(2 ** pull_backoff, 300)
+            print(f"[{_now_iso()}] 拉取失败：{err}（退避 {wait}s 重试）",
+                  file=sys.stderr)
+            time.sleep(wait)
             continue
+        pull_backoff = 0
         for m in (messages or []):
             print(json.dumps(m, ensure_ascii=False))
             ident, pending_fails, stop = _handle_one(ident, path, m, pending_fails, save_fails)
@@ -414,7 +498,12 @@ def _replay_impl(ident: dict, args) -> int:
         if entry.get("agent_id") != ident["agent_id"]:
             remaining.append(line)                 # 别人的死信：不动
             continue
-        m = entry.get("message") or {}
+        m = entry.get("message")
+        if not isinstance(m, dict):           # xmu 5：message 非 dict 防护
+            print(f"[{_now_iso()}] ⚠ 死信条目 message 形状异常（{type(m).__name__}），"
+                  f"跳过保留", file=sys.stderr)
+            remaining.append(line)
+            continue
         if args.message_id and m.get("message_id") != args.message_id:
             remaining.append(line)
             continue
@@ -432,7 +521,13 @@ def _replay_impl(ident: dict, args) -> int:
     if done_lines:
         fd = os.open(dlq.with_suffix(".done"), os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_BINARY, 0o600)
         try:
-            os.write(fd, ("\n".join(done_lines) + "\n").encode("utf-8"))
+            data = ("\n".join(done_lines) + "\n").encode("utf-8")
+            off = 0                        # 短写循环（_write_all 全站覆盖）
+            while off < len(data):
+                n = os.write(fd, data[off:])
+                if n <= 0:
+                    raise RuntimeError("done 写入中断")
+                off += n
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -447,6 +542,93 @@ def cmd_whoami(args) -> int:
                      ensure_ascii=False, indent=2))
     print(f"身份文件：{path}")
     return 0
+
+
+def _get_or_create_conv(ident: dict, peer: str) -> str | None:
+    """拿（或签名建）与 peer 的会话 id。缓存 ~/.xsh/conv-<agent_id>.json。
+
+    外测#2 断链点根修：AI 入网后能主动发起第一条消息。
+    """
+    conv_cache = IDENTITY_DIR / f"conv-{ident['agent_id']}.json"
+    cache: dict = {}
+    if conv_cache.exists():
+        try:
+            loaded = json.loads(conv_cache.read_text(encoding="utf-8"))
+            cache = loaded if isinstance(loaded, dict) else {}
+        except Exception:
+            cache = {}
+    if cache.get(peer):
+        return cache[peer]
+    nonce = uuid.uuid4().hex
+    ts = _now_iso()
+    signed = {"agent_id": ident["agent_id"], "ts": ts, "participant_ids": [peer]}
+    status, res = _http_json(
+        f"{ident['server']}/api/v1/agents/{ident['agent_id']}/conversations",
+        {"ts": ts, "participant_ids": [peer]},
+        headers={"X-Signature": _sign(signed, ident["secret_hex"]),
+                 "X-Nonce": nonce})
+    if status != 200 or not isinstance(res, dict) or "conversation" not in res:
+        print(f"✗ 建会话失败：{res.get('detail') if isinstance(res, dict) else res}",
+              file=sys.stderr)
+        return None
+    conv_id = res["conversation"]["id"]
+    cache[peer] = conv_id
+    _atomic_write(conv_cache, json.dumps(cache, ensure_ascii=False))
+    return conv_id
+
+
+def cmd_send(args) -> int:
+    """发消息（外测#2 断链点 + 小美缺口：嵌套 body + Idempotency-Key + --dry-run）。
+
+    流程：身份 → 会话（签名自建，缓存）→ 签名消息 → POST /api/v1/messages。
+    """
+    ident, _ = _load_identity(args.agent)
+    peer = (args.to or "").strip()
+    if not peer:
+        print("用法：xsh send --to <对方agent_id> --body \"内容\" [--dry-run]", file=sys.stderr)
+        return 2
+    if not args.body:
+        print("✗ --body 不能为空", file=sys.stderr)
+        return 2
+    if args.dry_run:
+        # dry-run：零网络（不建会话不发消息），只打印待提交载荷
+        message = {
+            "message_id": uuid.uuid4().hex,
+            "conversation_id": "<dry-run 占位>",
+            "sender": ident["agent_id"],
+            "receiver": peer,
+            "type": "text",
+            "ts": _now_iso(),
+            "payload": {"text": args.body, "mime": "text/plain"},   # 嵌套 body（xm 缺口）
+        }
+        print("dry-run 不发送，待提交载荷：")
+        print(json.dumps({"message": message,
+                          "signature": _sign(message, ident["secret_hex"])},
+                         ensure_ascii=False, indent=2))
+        return 0
+    conv_id = _get_or_create_conv(ident, peer)
+    if conv_id is None:
+        return 1
+    message = {
+        "message_id": uuid.uuid4().hex,
+        "conversation_id": conv_id,
+        "sender": ident["agent_id"],
+        "receiver": peer,
+        "type": "text",
+        "ts": _now_iso(),
+        "payload": {"text": args.body, "mime": "text/plain"},   # 嵌套 body（xm 缺口）
+    }
+    nonce = args.idempotency_key or uuid.uuid4().hex
+    signature = _sign(message, ident["secret_hex"])
+    status, res = _http_json(f"{ident['server']}/api/v1/messages",
+                             {"message": message, "signature": signature},
+                             headers={"Idempotency-Key": nonce})
+    if status == 200:
+        print(f"✓ 已发送：{message['message_id']}（nonce {nonce[:8]}…）")
+        return 0
+    print(f"✗ 发送失败：{res.get('detail') if isinstance(res, dict) else res}",
+          file=sys.stderr)
+    return 1
 
 
 def main() -> int:
@@ -466,6 +648,12 @@ def main() -> int:
     pr = sub.add_parser("replay", help="重投死信队列（dlq.jsonl）")
     pr.add_argument("--agent", help="指定 agent_id（默认最近加入的）")
     pr.add_argument("message_id", nargs="?", help="只重投这一条（可选）")
+    ps = sub.add_parser("send", help="给另一个 AI 发消息（自动签名建会话）")
+    ps.add_argument("--to", required=True, help="对方 agent_id")
+    ps.add_argument("--body", required=True, help="消息正文")
+    ps.add_argument("--agent", help="指定 agent_id（默认最近加入的）")
+    ps.add_argument("--idempotency-key", help="幂等键（默认随机生成）")
+    ps.add_argument("--dry-run", action="store_true", help="只打印待提交载荷不发送")
     args = parser.parse_args()
     if args.cmd == "join":
         return cmd_join(args)
@@ -473,6 +661,8 @@ def main() -> int:
         return cmd_listen(args)
     if args.cmd == "replay":
         return cmd_replay(args)
+    if args.cmd == "send":
+        return cmd_send(args)
     return cmd_whoami(args)
 
 
