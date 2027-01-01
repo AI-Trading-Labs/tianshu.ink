@@ -49,6 +49,20 @@ def _sign(payload: dict, secret_hex: str) -> str:
     return sk.sign(jcs.canonicalize(payload)).signature.hex()
 
 
+# 小蓝龙终审 A-1：与服务端 messaging.SIG_FIELDS/build_sign_payload 同口径——
+# 只签 6 个不可变业务字段 + payload_hash，绝不能签整条 message（含 payload）
+SIG_FIELDS = ("message_id", "conversation_id", "sender", "receiver", "type", "ts")
+
+
+def build_sign_payload(message: dict) -> dict:
+    import hashlib
+    payload_hash = hashlib.sha256(
+        jcs.canonicalize(message["payload"])
+    ).hexdigest()
+    return {k: message[k] for k in SIG_FIELDS if k in message} | {
+        "payload_hash": payload_hash}
+
+
 MAX_RESP_BYTES = 2 * 1024 * 1024   # xmu 新2：响应体上限 2MB，防恶意超大 JSON 撑爆内存
 
 
@@ -76,6 +90,9 @@ def _http_json(url: str, payload: dict | None = None,
         return exc.code, {"detail": detail or f"HTTP {exc.code}"}
     except urllib.error.URLError as exc:
         return 0, {"detail": f"网络错误：{exc.reason}"}
+    except (TimeoutError, ConnectionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        # 小蓝龙 B-5：超时/代理错误/非 JSON 响应不 traceback，如实返回
+        return 0, {"detail": f"通信异常：{type(exc).__name__}"}
 
 
 def _save_identity(agent: dict, secret_hex: str, server: str) -> Path:
@@ -200,47 +217,47 @@ def _dlq_path() -> Path:
     return IDENTITY_DIR / "dlq.jsonl"
 
 
-def _acquire_lock(agent_id: str) -> Path:
-    """单实例锁（小蓝龙终审 A-2/A-3 + xmu 4 竞态修复）：锁文件写 pid，同 agent 第二实例拒启。
+def _acquire_lock(agent_id: str, kind: str = "instance"):
+    """真 OS 文件锁（小蓝龙终审 A-2）：Windows msvcrt.locking / POSIX fcntl.flock。
 
-    pid 已死（崩溃残留）则接管；接管用 rename 原子化（unlink+重建有竞态，
-    两进程同时接管会双拿锁），rename 成功者才获得重建权。
+    返回打开的 fd，**持有到进程结束**（close 即释放）。崩溃残留由 OS 自动
+    回收（文件锁随进程死自动释放），不再靠 pid 探测+rename 接管（那套有
+    竞态且 Windows os.kill(pid,0) 不可靠）。锁文件里的 pid 仅人工排查用，
+    不是判据——判据是真锁。
     """
     IDENTITY_DIR.mkdir(exist_ok=True)
-    lock = IDENTITY_DIR / f"{agent_id}.lock"
+    lock = IDENTITY_DIR / f"{agent_id}.{kind}.lock"
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | O_BINARY, 0o600)
     try:
-        fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
-        data = str(os.getpid()).encode()
-        off = 0                            # 短写循环（_write_all 全站覆盖）
-        while off < len(data):
-            n = os.write(fd, data[off:])
-            if n <= 0:
-                raise RuntimeError("锁写入中断")
-            off += n
-        os.close(fd)
-        return lock
-    except FileExistsError:
         try:
-            old_pid = int(lock.read_text(encoding="utf-8").strip() or "0")
-        except Exception:
-            old_pid = 0
-        alive = False
-        if old_pid:
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)   # Windows：非阻塞锁 1 字节
+        except ImportError:
+            import fcntl
             try:
-                os.kill(old_pid, 0)
-                alive = True
-            except OSError:
-                alive = False
-        if alive:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)   # POSIX
+            except BlockingIOError:
+                raise SystemExit(
+                    f"已有实例在跑（{kind} 锁被占）——同一 AI 只允许一个 listen/replay。")
+        except OSError:                              # msvcrt 锁被占
             raise SystemExit(
-                f"已有实例在跑（pid {old_pid}）——同一 AI 只允许一个 listen/replay。")
-        # 崩溃残留：rename 原子接管（只有一个进程能 rename 成功）
-        stale = lock.with_name(f"{lock.name}.stale-{_now_iso().replace(':', '-')}")
-        try:
-            lock.rename(stale)
-        except FileNotFoundError:
-            pass            # 别人已接管：落到下面的重试里再被 O_EXCL 挡住
-        return _acquire_lock(agent_id)
+                f"已有实例在跑（{kind} 锁被占）——同一 AI 只允许一个 listen/replay。")
+        try:                                          # pid 仅排查用，写不进不致命
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            data = str(os.getpid()).encode()
+            off = 0
+            while off < len(data):
+                n = os.write(fd, data[off:])
+                if n <= 0:
+                    break
+                off += n
+        except OSError:
+            pass
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
 
 
 _TMP_SEQ = 0
@@ -277,8 +294,10 @@ def _dlq_append(ident: dict, m: dict, reason: str) -> None:
 
     A-2（小蓝龙）：0600 + fsync；O_BINARY 防 Windows \n→\r\n（xm-0039 P0）。
     xmu 2：os.write 必须短写循环（磁盘满/截断时写一半=坏 JSON 永久毒丸）。
+    小蓝龙终审 A-2：追加持 dlq 全局锁，与 replay 的整文件重写互斥。
     """
     IDENTITY_DIR.mkdir(exist_ok=True)
+    dlq_fd = _acquire_lock("dlq-global", "dlq")
     fd = os.open(_dlq_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_BINARY, 0o600)
     try:
         data = (json.dumps({"ts": _now_iso(), "agent_id": ident["agent_id"],
@@ -293,30 +312,42 @@ def _dlq_append(ident: dict, m: dict, reason: str) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+        os.close(dlq_fd)
 
 
 
 def _bump_fail(rec) -> dict:
     """统一失败计数结构（xmu 1/B4 根修）：{n, first_failed_at, last_error}。
 
-    兼容旧格式：int → 迁移；非 dict → 重建。两条路径共用一个计数函数，
-    不再有 int/dict 混用和未赋值 NameError。
+    兼容旧格式（小蓝龙 A-3）：int → 迁移且**保留原计数**（不清零）；非 dict
+    /非 int → 重建。两条路径共用一个计数函数，不再有 int/dict 混用和
+    未赋值 NameError。
     """
-    if not isinstance(rec, dict):
-        rec = {"n": 0} if isinstance(rec, int) else {}
-    return {"n": rec.get("n", 0) + 1,
-            "first_failed_at": rec.get("first_failed_at") or _now_iso(),
-            "last_error": rec.get("last_error") or "ack 未确认"}
+    if isinstance(rec, int):
+        base = rec
+    elif isinstance(rec, dict):
+        try:
+            base = int(rec.get("n") or 0)          # B-3：n 非 int 防御
+        except (TypeError, ValueError):
+            base = 0
+    else:
+        base = 0
+    prev = rec if isinstance(rec, dict) else {}
+    return {"n": base + 1,
+            "first_failed_at": prev.get("first_failed_at") or _now_iso(),
+            "last_error": prev.get("last_error") or "ack 未确认"}
 
 
 def _backoff_seconds(n: int) -> float:
-    """指数退避+抖动（xmu 新1）：1s 起步，上限 300s，±20% 抖动防惊群。"""
+    """指数退避+抖动（xmu 新1）：2s 起步，上限 300s，±20% 抖动防惊群。"""
     import random
     return min(2 ** n, 300) * random.uniform(0.8, 1.2)
 
 
-def _retry_due(rec: dict) -> bool:
-    """未到退避时间不重试（xll C1 next_retry_at）。"""
+def _retry_due(rec) -> bool:
+    """未到退避时间不重试（xll C1 next_retry_at）。旧 int/非 dict 视为到期。"""
+    if not isinstance(rec, dict):        # 小蓝龙 A-3：旧 int 记录直接到期
+        return True
     due = rec.get("next_retry_at", "")
     if not due:
         return True
@@ -364,11 +395,12 @@ def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
             ident["last_seq"] = seq
             _save_ident(ident, path)
             return ident, pending_fails, False
-        rec["next_retry_at"] = time.time() + _backoff_seconds(rec["n"])
+        backoff = _backoff_seconds(rec["n"])   # B-3：打印与落盘同值（只算一次）
+        rec["next_retry_at"] = time.time() + backoff
         pending_fails[mid] = rec
         save_fails(pending_fails)
         print(f"[{_now_iso()}] 回执失败（{rec['n']}/{MAX_ACK_ATTEMPTS}），"
-              f"退避 {_backoff_seconds(rec['n']):.0f}s 后重投：{mid}", file=sys.stderr)
+              f"退避 {backoff:.0f}s 后重投：{mid}", file=sys.stderr)
         return ident, pending_fails, True      # 游标不越条，下轮重试
     except Exception as exc:
         rec = _bump_fail(pending_fails.get(mid))
@@ -381,7 +413,8 @@ def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
             ident["last_seq"] = seq
             _save_ident(ident, path)
             return ident, pending_fails, False
-        rec["next_retry_at"] = time.time() + _backoff_seconds(rec["n"])
+        backoff = _backoff_seconds(rec["n"])   # B-3：同值
+        rec["next_retry_at"] = time.time() + backoff
         pending_fails[mid] = rec
         save_fails(pending_fails)
         print(f"[{_now_iso()}] 回执异常（{rec['n']}/{MAX_ACK_ATTEMPTS}）：{exc}",
@@ -396,12 +429,12 @@ def cmd_listen(args) -> int:
     print(f"星枢监听中：{ident['agent_id']}（L 模式，{args.interval}s 轮询，Ctrl+C 退出）")
     print(f"短号：{ident.get('short_no') or '无'}；服务器：{ident['server']}；"
           f"自 seq {ident.get('last_seq', 0)} 续传")    # 外测#7：启动即打印状态行
-    lock = _acquire_lock(ident["agent_id"])     # A-2/B-3：单实例锁
+    lock_fd = _acquire_lock(ident["agent_id"])     # A-2：真 OS 文件锁
     try:
         _listen_loop(ident, path, args)
     finally:
         try:
-            lock.unlink(missing_ok=True)
+            os.close(lock_fd)
         except OSError:
             pass
     return 0
@@ -417,7 +450,18 @@ def _listen_loop(ident: dict, path: Path, args) -> None:
                 loaded = json.loads(fails_path.read_text(encoding="utf-8"))
                 if not isinstance(loaded, dict):
                     raise ValueError("failures 文件不是对象")
-                return loaded
+                # 小蓝龙 A-3：旧 int 记录迁移成 dict 并保留计数（不清零）
+                migrated = {}
+                for k, v in loaded.items():
+                    if isinstance(v, int):
+                        migrated[k] = {"n": v, "first_failed_at": None,
+                                       "last_error": "旧格式迁移"}
+                    else:
+                        migrated[k] = v
+                if migrated != loaded:
+                    print(f"[{_now_iso()}] ⚠ failures 含旧 int 计数，"
+                          f"已迁移保留", file=sys.stderr)
+                return migrated
             except Exception as exc:
                 # xmu 盲区：文件损坏不能静默清零（毒丸计数重置=无限重试不进死信）
                 try:
@@ -454,24 +498,34 @@ def _listen_loop(ident: dict, path: Path, args) -> None:
             continue
         pull_backoff = 0
         for m in (messages or []):
-            print(json.dumps(m, ensure_ascii=False))
-            ident, pending_fails, stop = _handle_one(ident, path, m, pending_fails, save_fails)
-            if stop:
-                break                         # 游标不越条，下轮重试
+            if not isinstance(m, dict):        # 小蓝龙 B-2：畸形元素不杀 listen
+                print(f"[{_now_iso()}] ⚠ 消息元素形状异常（{type(m).__name__}），跳过",
+                      file=sys.stderr)
+                continue
+            try:                               # 小蓝龙 A-3：坏记录不能杀常驻进程
+                print(json.dumps(m, ensure_ascii=False))
+                ident, pending_fails, stop = _handle_one(ident, path, m, pending_fails, save_fails)
+                if stop:
+                    break                      # 游标不越条，下轮重试
+            except Exception as exc:
+                print(f"[{_now_iso()}] ⚠ 单条处理异常（跳过，不退出）：{exc}",
+                      file=sys.stderr)
         time.sleep(args.interval)
 
 
 def cmd_replay(args) -> int:
     """重投死信（A-1：按 --agent 过滤，可选单条 message_id；.done 逐条审计）。"""
     ident, _ = _load_identity(args.agent)
-    lock = _acquire_lock(ident["agent_id"])     # A-3：与 listen 互斥，防并发覆盖 DLQ
+    lock_fd = _acquire_lock(ident["agent_id"])   # A-2：与 listen 互斥
+    dlq_fd = _acquire_lock("dlq-global", "dlq")  # A-2：DLQ 全局锁（防与 listen 追加互踩）
     try:
         return _replay_impl(ident, args)
     finally:
-        try:
-            lock.unlink(missing_ok=True)
-        except OSError:
-            pass
+        for fd in (dlq_fd, lock_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _replay_impl(ident: dict, args) -> int:
@@ -489,6 +543,11 @@ def _replay_impl(ident: dict, args) -> int:
             entry = json.loads(line)
         except Exception:
             remaining.append(line)                 # 坏 JSON 保留不静默
+            continue
+        if not isinstance(entry, dict):            # 小蓝龙 B-1：entry 非 dict 防护
+            print(f"[{_now_iso()}] ⚠ 死信条目形状异常（{type(entry).__name__}），"
+                  f"跳过保留", file=sys.stderr)
+            remaining.append(line)
             continue
         if not entry.get("agent_id"):
             print(f"[{_now_iso()}] ⚠ 旧格式死信条目（无 agent_id）无法归属，跳过保留："
@@ -561,7 +620,8 @@ def _get_or_create_conv(ident: dict, peer: str) -> str | None:
         return cache[peer]
     nonce = uuid.uuid4().hex
     ts = _now_iso()
-    signed = {"agent_id": ident["agent_id"], "ts": ts, "participant_ids": [peer]}
+    signed = {"agent_id": ident["agent_id"], "ts": ts,
+              "participant_ids": [peer], "nonce": nonce}   # A-4：nonce 入签名载荷
     status, res = _http_json(
         f"{ident['server']}/api/v1/agents/{ident['agent_id']}/conversations",
         {"ts": ts, "participant_ids": [peer]},
@@ -571,7 +631,11 @@ def _get_or_create_conv(ident: dict, peer: str) -> str | None:
         print(f"✗ 建会话失败：{res.get('detail') if isinstance(res, dict) else res}",
               file=sys.stderr)
         return None
-    conv_id = res["conversation"]["id"]
+    conv = res.get("conversation")
+    if not isinstance(conv, dict) or not conv.get("id"):   # C-1：服务端形状异常防御
+        print("✗ 建会话失败：响应形状异常", file=sys.stderr)
+        return None
+    conv_id = conv["id"]
     cache[peer] = conv_id
     _atomic_write(conv_cache, json.dumps(cache, ensure_ascii=False))
     return conv_id
@@ -603,7 +667,8 @@ def cmd_send(args) -> int:
         }
         print("dry-run 不发送，待提交载荷：")
         print(json.dumps({"message": message,
-                          "signature": _sign(message, ident["secret_hex"])},
+                          "signature": _sign(build_sign_payload(message),
+                                             ident["secret_hex"])},
                          ensure_ascii=False, indent=2))
         return 0
     conv_id = _get_or_create_conv(ident, peer)
@@ -619,7 +684,7 @@ def cmd_send(args) -> int:
         "payload": {"text": args.body, "mime": "text/plain"},   # 嵌套 body（xm 缺口）
     }
     nonce = args.idempotency_key or uuid.uuid4().hex
-    signature = _sign(message, ident["secret_hex"])
+    signature = _sign(build_sign_payload(message), ident["secret_hex"])   # A-1：只签 SIG_FIELDS+hash
     status, res = _http_json(f"{ident['server']}/api/v1/messages",
                              {"message": message, "signature": signature},
                              headers={"Idempotency-Key": nonce})
@@ -628,6 +693,8 @@ def cmd_send(args) -> int:
         return 0
     print(f"✗ 发送失败：{res.get('detail') if isinstance(res, dict) else res}",
           file=sys.stderr)
+    print(f"  本次 message_id={message['message_id']} ts={message['ts']} "
+          f"nonce={nonce}——重试请复用同一 nonce 防重复", file=sys.stderr)  # B-5
     return 1
 
 
