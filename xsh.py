@@ -426,13 +426,23 @@ def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
     """
     raw_seq = m.get("delivery_seq", 0)
     mid = m.get("message_id", "?")
-    if not isinstance(raw_seq, int) or raw_seq <= 0:   # 三审 B-1：非正整数 seq
-        if mid in _seen_bad_seqs:
+    if not isinstance(raw_seq, int) or raw_seq <= 0:   # 四审 B-1：非正整数 seq
+        # 去重键：缺 message_id（"?"）用消息内容 hash，防共用键互相误判
+        import hashlib as _hl
+        dedup_key = (mid if mid and mid != "?"
+                     else _hl.sha256(json.dumps(m, ensure_ascii=False,
+                                                sort_keys=True)
+                                     .encode()).hexdigest()[:16])
+        if dedup_key in _seen_bad_seqs:
             return ident, pending_fails, False   # 已落过死信，跳过不重复写
-        _seen_bad_seqs.add(mid)
         print(f"[{_now_iso()}] ⚠ delivery_seq 形状异常（{raw_seq!r}），"
               f"消息落死信留证：{mid}", file=sys.stderr)
-        _dlq_append(ident, m, f"delivery_seq 形状异常：{raw_seq!r}")
+        try:
+            _dlq_append(ident, m, f"delivery_seq 形状异常：{raw_seq!r}")
+        except LockBusy:
+            # 落盘失败不留标记：下轮重试（锁忙是瞬态）；stop 防本消息静默丢
+            return ident, pending_fails, True
+        _seen_bad_seqs.add(dedup_key)           # 成功之后才标记（失败不吞）
         # 不推进游标（无有效 seq），但也不 stop：不卡住同批后续正常消息
         return ident, pending_fails, False
     seq = raw_seq
@@ -677,6 +687,18 @@ def cmd_whoami(args) -> int:
     return 0
 
 
+def _conv_from_cache(ident: dict, peer: str) -> str | None:
+    """只读会话缓存（dry-run 用，零网络）。"""
+    conv_cache = IDENTITY_DIR / f"conv-{ident['agent_id']}.json"
+    try:
+        loaded = json.loads(conv_cache.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict) and loaded.get(peer):
+            return loaded[peer]
+    except Exception:
+        pass
+    return None
+
+
 def _get_or_create_conv(ident: dict, peer: str) -> str | None:
     """拿（或签名建）与 peer 的会话 id。缓存 ~/.xsh/conv-<agent_id>.json。
 
@@ -730,9 +752,11 @@ def cmd_send(args) -> int:
         return 2
     if args.dry_run:
         # dry-run：零网络（不建会话不发消息），只打印待提交载荷
+        cached_conv = _conv_from_cache(ident, peer)   # 四审 C-1：有缓存用真会话 id
+        conv_placeholder = cached_conv or "<dry-run 无会话缓存，此签名不可直接发送>"
         message = {
             "message_id": args.message_id or uuid.uuid4().hex,   # 三审 C-2：dry-run 同信封
-            "conversation_id": "<dry-run 占位>",
+            "conversation_id": conv_placeholder,
             "sender": ident["agent_id"],
             "receiver": peer,
             "type": "text",
