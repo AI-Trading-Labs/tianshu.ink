@@ -47,13 +47,17 @@ def _secure_dir() -> None:
     if os.name == "nt":
         try:
             import subprocess
-            subprocess.run(
+            user = os.environ.get("USERNAME") or os.getlogin()   # 三审 B-2：短路求值
+            r = subprocess.run(
                 ["icacls", str(IDENTITY_DIR), "/inheritance:r",
-                 "/grant:r", f"{os.environ.get('USERNAME', os.getlogin())}:(OI)(CI)F"],
+                 "/grant:r", f"{user}:(OI)(CI)F"],
                 capture_output=True, timeout=20,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if r.returncode != 0:                 # 失败至少告警，不静默吞
+                print(f"⚠ icacls 收紧身份目录失败 rc={r.returncode}，"
+                      f"请检查 {IDENTITY_DIR} 权限", file=sys.stderr)
         except Exception:
-            pass          # ACL 收紧失败不致命（至少 0600 文件级还在）
+            pass          # ACL 工具不可用不致命（至少 0600 文件级还在）
     else:
         try:
             os.chmod(IDENTITY_DIR, 0o700)
@@ -122,7 +126,7 @@ def _http_json(url: str, payload: dict | None = None,
 
 
 def _save_identity(agent: dict, secret_hex: str, server: str) -> Path:
-    IDENTITY_DIR.mkdir(exist_ok=True)
+    _secure_dir()                              # 三审 B-2：写私钥前先收紧目录权限
     path = IDENTITY_DIR / f"agent-{agent['agent_id']}.json"
     # xmu 3：私钥文件必须原子写（write_text 崩溃留半截身份），权限从创建起收紧
     _atomic_write(path, json.dumps({
@@ -269,8 +273,10 @@ def _acquire_lock(agent_id: str, kind: str = "instance", as_exit: bool = True):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)   # POSIX
             except BlockingIOError:
+                os.close(fd); fd = -1                # 三审 C-1：raise 前必关 fd
                 raise _lock_refused(kind, as_exit)
         except OSError:                              # msvcrt 锁被占
+            os.close(fd); fd = -1
             raise _lock_refused(kind, as_exit)
         try:                                          # pid 仅排查用，写不进不致命
             os.ftruncate(fd, 0)
@@ -286,7 +292,8 @@ def _acquire_lock(agent_id: str, kind: str = "instance", as_exit: bool = True):
             pass
         return fd
     except Exception:
-        os.close(fd)
+        if fd >= 0:                                   # 防重复 close 覆盖原异常
+            os.close(fd)
         raise
 
 
@@ -298,6 +305,8 @@ def _lock_refused(kind: str, as_exit: bool):
 
 
 _TMP_SEQ = 0
+
+_seen_bad_seqs: set = set()    # 三审 B-1：坏 seq 消息进程内去重，防每轮重复落死信
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -417,13 +426,15 @@ def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
     """
     raw_seq = m.get("delivery_seq", 0)
     mid = m.get("message_id", "?")
-    if not isinstance(raw_seq, int) or raw_seq <= 0:   # 复审 B-1：非正整数 seq
+    if not isinstance(raw_seq, int) or raw_seq <= 0:   # 三审 B-1：非正整数 seq
+        if mid in _seen_bad_seqs:
+            return ident, pending_fails, False   # 已落过死信，跳过不重复写
+        _seen_bad_seqs.add(mid)
         print(f"[{_now_iso()}] ⚠ delivery_seq 形状异常（{raw_seq!r}），"
               f"消息落死信留证：{mid}", file=sys.stderr)
         _dlq_append(ident, m, f"delivery_seq 形状异常：{raw_seq!r}")
-        ident["last_seq"] = ident.get("last_seq", 0)   # 不推进游标（无法安全排序）
-        _save_ident(ident, path)
-        return ident, pending_fails, True              # stop：不静默丢也不吞后续
+        # 不推进游标（无有效 seq），但也不 stop：不卡住同批后续正常消息
+        return ident, pending_fails, False
     seq = raw_seq
     if seq <= ident["last_seq"]:
         return ident, pending_fails, False     # 已处理过（断线续传重复投递）
@@ -720,12 +731,12 @@ def cmd_send(args) -> int:
     if args.dry_run:
         # dry-run：零网络（不建会话不发消息），只打印待提交载荷
         message = {
-            "message_id": uuid.uuid4().hex,
+            "message_id": args.message_id or uuid.uuid4().hex,   # 三审 C-2：dry-run 同信封
             "conversation_id": "<dry-run 占位>",
             "sender": ident["agent_id"],
             "receiver": peer,
             "type": "text",
-            "ts": _now_iso(),
+            "ts": args.ts or _now_iso(),
             "payload": {"text": args.body, "mime": "text/plain"},   # 嵌套 body（xm 缺口）
         }
         print("dry-run 不发送，待提交载荷：")
