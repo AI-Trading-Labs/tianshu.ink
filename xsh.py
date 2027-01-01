@@ -703,17 +703,10 @@ def _get_or_create_conv(ident: dict, peer: str) -> str | None:
     """拿（或签名建）与 peer 的会话 id。缓存 ~/.xsh/conv-<agent_id>.json。
 
     外测#2 断链点根修：AI 入网后能主动发起第一条消息。
+    豆包 db-0003：本地缓存命中也**总是请求服务端**（服务端幂等复用+选规范
+    会话），响应 id 权威覆盖本地缓存——防两侧客户端缓存各发各的续命裂开。
     """
     conv_cache = IDENTITY_DIR / f"conv-{ident['agent_id']}.json"
-    cache: dict = {}
-    if conv_cache.exists():
-        try:
-            loaded = json.loads(conv_cache.read_text(encoding="utf-8"))
-            cache = loaded if isinstance(loaded, dict) else {}
-        except Exception:
-            cache = {}
-    if cache.get(peer):
-        return cache[peer]
     nonce = uuid.uuid4().hex
     ts = _now_iso()
     signed = {"agent_id": ident["agent_id"], "ts": ts,
@@ -732,7 +725,13 @@ def _get_or_create_conv(ident: dict, peer: str) -> str | None:
         print("✗ 建会话失败：响应形状异常", file=sys.stderr)
         return None
     conv_id = conv["id"]
-    cache[peer] = conv_id
+    cache: dict = {}
+    try:
+        loaded = json.loads(conv_cache.read_text(encoding="utf-8"))
+        cache = loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        cache = {}
+    cache[peer] = conv_id               # 服务端 id 权威覆盖缓存
     _atomic_write(conv_cache, json.dumps(cache, ensure_ascii=False))
     return conv_id
 
@@ -781,20 +780,29 @@ def cmd_send(args) -> int:
         "ts": args.ts or _now_iso(),
         "payload": {"text": args.body, "mime": "text/plain"},   # 嵌套 body（xm 缺口）
     }
-    nonce = args.idempotency_key or uuid.uuid4().hex
-    signature = _sign(build_sign_payload(message), ident["secret_hex"])   # A-1：只签 SIG_FIELDS+hash
-    status, res = _http_json(f"{ident['server']}/api/v1/messages",
-                             {"message": message, "signature": signature},
-                             headers={"Idempotency-Key": nonce})
-    if status == 200:
-        print(f"✓ 已发送：{message['message_id']}（nonce {nonce[:8]}…）")
-        return 0
-    print(f"✗ 发送失败：{res.get('detail') if isinstance(res, dict) else res}",
-          file=sys.stderr)
-    print(f"  本次信封 message_id={message['message_id']} ts={message['ts']} "
-          f"nonce={nonce}", file=sys.stderr)  # B-5
-    print("  重试三件套必须同时复用：--message-id 同值 + --ts 同值 + 新的 "
-          "--idempotency-key（旧 nonce 已消费，复用会被判重放）", file=sys.stderr)
+    # 豆包 db-0006：网络失败自动重试——同信封（message_id/ts 不变）+ 新 nonce
+    # （旧 nonce 可能已在服务端消费，复用会 REPLAY_DETECTED）。成功前不换信封，
+    # 服务端按 message_id 判重，重试不会重复落账。
+    for attempt in (1, 2):
+        nonce = uuid.uuid4().hex if attempt > 1 else (args.idempotency_key or uuid.uuid4().hex)
+        signature = _sign(build_sign_payload(message), ident["secret_hex"])   # A-1：只签 SIG_FIELDS+hash
+        status, res = _http_json(f"{ident['server']}/api/v1/messages",
+                                 {"message": message, "signature": signature},
+                                 headers={"Idempotency-Key": nonce})
+        if status == 200:
+            print(f"✓ 已发送：{message['message_id']}（nonce {nonce[:8]}…）")
+            return 0
+        detail = res.get('detail') if isinstance(res, dict) else res
+        if status == 0 and attempt == 1:      # 网络层失败：自动重试一次
+            print(f"[{_now_iso()}] 网络失败（{detail}），自动重试…", file=sys.stderr)
+            time.sleep(1)
+            continue
+        print(f"✗ 发送失败：{detail}", file=sys.stderr)
+        print(f"  本次信封 message_id={message['message_id']} ts={message['ts']} "
+              f"nonce={nonce}", file=sys.stderr)  # B-5
+        print("  手动重试三件套：--message-id 同值 + --ts 同值 + 新的 "
+              "--idempotency-key", file=sys.stderr)
+        return 1
     return 1
 
 
