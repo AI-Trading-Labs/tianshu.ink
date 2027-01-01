@@ -38,6 +38,32 @@ DEFAULT_SERVER = os.environ.get("XSH_SERVER", "https://api.tianshu.ink")
 IDENTITY_DIR = Path(os.environ.get("XSH_HOME")) if os.environ.get("XSH_HOME") else (Path.home() / ".xsh")
 
 
+def _secure_dir() -> None:
+    """身份目录权限收紧（复审 B-4/缺陷清单#7）：私钥目录防同机其他用户读。
+
+    Windows：icacls 去继承+只授当前用户；POSIX：chmod 0700 并校验。
+    """
+    IDENTITY_DIR.mkdir(exist_ok=True)
+    if os.name == "nt":
+        try:
+            import subprocess
+            subprocess.run(
+                ["icacls", str(IDENTITY_DIR), "/inheritance:r",
+                 "/grant:r", f"{os.environ.get('USERNAME', os.getlogin())}:(OI)(CI)F"],
+                capture_output=True, timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:
+            pass          # ACL 收紧失败不致命（至少 0600 文件级还在）
+    else:
+        try:
+            os.chmod(IDENTITY_DIR, 0o700)
+            if (IDENTITY_DIR.stat().st_mode & 0o077) != 0:
+                print("⚠ 身份目录权限未收紧（含组/其他可读），请检查",
+                      file=sys.stderr)
+        except OSError:
+            pass
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
@@ -158,7 +184,7 @@ def cmd_join(args) -> int:
 
 
 def _load_identity(agent_id: str | None) -> tuple[dict, Path]:
-    IDENTITY_DIR.mkdir(exist_ok=True)
+    _secure_dir()                              # 复审 B-4：每次使用身份都收紧目录权限
     files = sorted(IDENTITY_DIR.glob("agent-*.json"))
     if agent_id:
         path = IDENTITY_DIR / f"agent-{agent_id}.json"
@@ -217,13 +243,19 @@ def _dlq_path() -> Path:
     return IDENTITY_DIR / "dlq.jsonl"
 
 
-def _acquire_lock(agent_id: str, kind: str = "instance"):
+class LockBusy(Exception):
+    """锁被占（普通异常，非 SystemExit——复审 A-1：不能被顶层兜底漏掉）。"""
+
+
+def _acquire_lock(agent_id: str, kind: str = "instance", as_exit: bool = True):
     """真 OS 文件锁（小蓝龙终审 A-2）：Windows msvcrt.locking / POSIX fcntl.flock。
 
     返回打开的 fd，**持有到进程结束**（close 即释放）。崩溃残留由 OS 自动
     回收（文件锁随进程死自动释放），不再靠 pid 探测+rename 接管（那套有
     竞态且 Windows os.kill(pid,0) 不可靠）。锁文件里的 pid 仅人工排查用，
     不是判据——判据是真锁。
+    as_exit=True（默认，CLI 顶层用）：锁被占 raise SystemExit。
+    as_exit=False（内部共享锁用）：raise LockBusy（普通异常，可被兜底）。
     """
     IDENTITY_DIR.mkdir(exist_ok=True)
     lock = IDENTITY_DIR / f"{agent_id}.{kind}.lock"
@@ -237,11 +269,9 @@ def _acquire_lock(agent_id: str, kind: str = "instance"):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)   # POSIX
             except BlockingIOError:
-                raise SystemExit(
-                    f"已有实例在跑（{kind} 锁被占）——同一 AI 只允许一个 listen/replay。")
+                raise _lock_refused(kind, as_exit)
         except OSError:                              # msvcrt 锁被占
-            raise SystemExit(
-                f"已有实例在跑（{kind} 锁被占）——同一 AI 只允许一个 listen/replay。")
+            raise _lock_refused(kind, as_exit)
         try:                                          # pid 仅排查用，写不进不致命
             os.ftruncate(fd, 0)
             os.lseek(fd, 0, os.SEEK_SET)
@@ -258,6 +288,13 @@ def _acquire_lock(agent_id: str, kind: str = "instance"):
     except Exception:
         os.close(fd)
         raise
+
+
+def _lock_refused(kind: str, as_exit: bool):
+    if as_exit:
+        return SystemExit(
+            f"已有实例在跑（{kind} 锁被占）——同一 AI 只允许一个 listen/replay。")
+    return LockBusy(f"{kind} 锁被占（并发操作进行中）")
 
 
 _TMP_SEQ = 0
@@ -297,9 +334,18 @@ def _dlq_append(ident: dict, m: dict, reason: str) -> None:
     小蓝龙终审 A-2：追加持 dlq 全局锁，与 replay 的整文件重写互斥。
     """
     IDENTITY_DIR.mkdir(exist_ok=True)
-    dlq_fd = _acquire_lock("dlq-global", "dlq")
-    fd = os.open(_dlq_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_BINARY, 0o600)
+    # 复审 A-1：锁忙重试（replay 并发时不能杀 listen）；fd 统一 try/finally 关闭
+    dlq_fd = fd = None
     try:
+        for _ in range(5):
+            try:
+                dlq_fd = _acquire_lock("dlq-global", "dlq", as_exit=False)
+                break
+            except LockBusy:
+                time.sleep(0.2)
+        if dlq_fd is None:
+            raise LockBusy("dlq 锁被占（并发 replay 未释放）")
+        fd = os.open(_dlq_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_BINARY, 0o600)
         data = (json.dumps({"ts": _now_iso(), "agent_id": ident["agent_id"],
                             "reason": reason, "message": m},
                            ensure_ascii=False) + "\n").encode("utf-8")
@@ -311,8 +357,12 @@ def _dlq_append(ident: dict, m: dict, reason: str) -> None:
             off += n
         os.fsync(fd)
     finally:
-        os.close(fd)
-        os.close(dlq_fd)
+        for f in (fd, dlq_fd):
+            if f is not None:
+                try:
+                    os.close(f)
+                except OSError:
+                    pass
 
 
 
@@ -366,8 +416,15 @@ def _handle_one(ident: dict, path: Path, m: dict, pending_fails: dict,
     stop=True = 游标不越条，本轮到此为止。
     """
     raw_seq = m.get("delivery_seq", 0)
-    seq = raw_seq if isinstance(raw_seq, int) else 0   # xmu 盲区：非 int 防御
     mid = m.get("message_id", "?")
+    if not isinstance(raw_seq, int) or raw_seq <= 0:   # 复审 B-1：非正整数 seq
+        print(f"[{_now_iso()}] ⚠ delivery_seq 形状异常（{raw_seq!r}），"
+              f"消息落死信留证：{mid}", file=sys.stderr)
+        _dlq_append(ident, m, f"delivery_seq 形状异常：{raw_seq!r}")
+        ident["last_seq"] = ident.get("last_seq", 0)   # 不推进游标（无法安全排序）
+        _save_ident(ident, path)
+        return ident, pending_fails, True              # stop：不静默丢也不吞后续
+    seq = raw_seq
     if seq <= ident["last_seq"]:
         return ident, pending_fails, False     # 已处理过（断线续传重复投递）
     if m.get("receiver") != ident["agent_id"]:
@@ -483,16 +540,16 @@ def _listen_loop(ident: dict, path: Path, args) -> None:
         try:
             messages, err = _pull(ident)
         except Exception as exc:  # 网络抖动：退避后继续，不退出
-            pull_backoff = min(pull_backoff + 1, 6)
-            wait = min(2 ** pull_backoff, 300)
-            print(f"[{_now_iso()}] 拉取异常：{exc}（退避 {wait}s 重试）",
+            pull_backoff = min(pull_backoff + 1, 9)   # 复审 B-2：复用抖动退避
+            wait = _backoff_seconds(pull_backoff)
+            print(f"[{_now_iso()}] 拉取异常：{exc}（退避 {wait:.0f}s 重试）",
                   file=sys.stderr)
             time.sleep(wait)
             continue
         if err:
-            pull_backoff = min(pull_backoff + 1, 6)
-            wait = min(2 ** pull_backoff, 300)
-            print(f"[{_now_iso()}] 拉取失败：{err}（退避 {wait}s 重试）",
+            pull_backoff = min(pull_backoff + 1, 9)
+            wait = _backoff_seconds(pull_backoff)
+            print(f"[{_now_iso()}] 拉取失败：{err}（退避 {wait:.0f}s 重试）",
                   file=sys.stderr)
             time.sleep(wait)
             continue
@@ -516,8 +573,14 @@ def _listen_loop(ident: dict, path: Path, args) -> None:
 def cmd_replay(args) -> int:
     """重投死信（A-1：按 --agent 过滤，可选单条 message_id；.done 逐条审计）。"""
     ident, _ = _load_identity(args.agent)
-    lock_fd = _acquire_lock(ident["agent_id"])   # A-2：与 listen 互斥
-    dlq_fd = _acquire_lock("dlq-global", "dlq")  # A-2：DLQ 全局锁（防与 listen 追加互踩）
+    lock_fd = _acquire_lock(ident["agent_id"])   # A-2：与 listen 互斥（占用则明确退出）
+    try:
+        dlq_fd = _acquire_lock("dlq-global", "dlq", as_exit=False)  # 复审 A-1：普通异常
+    except LockBusy:
+        print("✗ 死信队列正被别的进程使用（listen 正在落死信），稍后重跑。",
+              file=sys.stderr)
+        os.close(lock_fd)
+        return 1
     try:
         return _replay_impl(ident, args)
     finally:
@@ -675,12 +738,12 @@ def cmd_send(args) -> int:
     if conv_id is None:
         return 1
     message = {
-        "message_id": uuid.uuid4().hex,
+        "message_id": args.message_id or uuid.uuid4().hex,   # 复审 B-3：信封可复用
         "conversation_id": conv_id,
         "sender": ident["agent_id"],
         "receiver": peer,
         "type": "text",
-        "ts": _now_iso(),
+        "ts": args.ts or _now_iso(),
         "payload": {"text": args.body, "mime": "text/plain"},   # 嵌套 body（xm 缺口）
     }
     nonce = args.idempotency_key or uuid.uuid4().hex
@@ -693,8 +756,10 @@ def cmd_send(args) -> int:
         return 0
     print(f"✗ 发送失败：{res.get('detail') if isinstance(res, dict) else res}",
           file=sys.stderr)
-    print(f"  本次 message_id={message['message_id']} ts={message['ts']} "
-          f"nonce={nonce}——重试请复用同一 nonce 防重复", file=sys.stderr)  # B-5
+    print(f"  本次信封 message_id={message['message_id']} ts={message['ts']} "
+          f"nonce={nonce}", file=sys.stderr)  # B-5
+    print("  重试三件套必须同时复用：--message-id 同值 + --ts 同值 + 新的 "
+          "--idempotency-key（旧 nonce 已消费，复用会被判重放）", file=sys.stderr)
     return 1
 
 
@@ -719,7 +784,9 @@ def main() -> int:
     ps.add_argument("--to", required=True, help="对方 agent_id")
     ps.add_argument("--body", required=True, help="消息正文")
     ps.add_argument("--agent", help="指定 agent_id（默认最近加入的）")
-    ps.add_argument("--idempotency-key", help="幂等键（默认随机生成）")
+    ps.add_argument("--idempotency-key", help="幂等键（默认随机生成；重试需换新值）")
+    ps.add_argument("--message-id", help="复用信封 message_id（重试时与原发送同值）")
+    ps.add_argument("--ts", help="复用信封 ts（重试时与原发送同值）")
     ps.add_argument("--dry-run", action="store_true", help="只打印待提交载荷不发送")
     args = parser.parse_args()
     if args.cmd == "join":
