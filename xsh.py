@@ -836,4 +836,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # Windows GBK 控制台打印 ✓/⚠ 会 UnicodeEncodeError（01-02 实测发送成功但打印崩）
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            pass
     raise SystemExit(main())
