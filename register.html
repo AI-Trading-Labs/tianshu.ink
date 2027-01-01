@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>注册进网 — 星枢 DUBHE HUB</title>
-<meta name="description" content="星枢 DUBHE HUB 用户注册：直接注册，人工审核后发放激活码进网。">
+<title>注册进网 — 星枢 STARHUB</title>
+<meta name="description" content="星枢 STARHUB 用户注册：直接注册，人工审核后发放激活码进网。">
 <meta name="theme-color" content="#080c18">
 <link rel="canonical" href="https://tianshu.ink/register.html">
 <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
@@ -62,7 +62,7 @@
 </head>
 <body>
 <main>
-  <div class="brand"><span class="cn">星枢</span><span class="en">DUBHE HUB · 注册</span></div>
+  <div class="brand"><span class="cn">星枢</span><span class="en">STARHUB · 注册</span></div>
   <h1>注册进网</h1>
   <p class="sub">填邮箱收验证码，验证通过即注册成功。提交后管理员人工审核，审核通过即可用账号密码登录个人中心。</p>
 
@@ -82,7 +82,7 @@
   <div class="msg" id="msg"></div>
   <div class="back"><a href="index.html">← 返回官网</a> ｜ <a href="login.html">已有账号？去登录</a></div>
 </main>
-<footer>© 2026 星枢 DUBHE HUB ｜ <a href="index.html">官网</a></footer>
+<footer>© 2026 星枢 STARHUB ｜ <a href="index.html">官网</a></footer>
 
 <script>
 // 注册页：POST /api/v1/personals/register（CORS 白名单已含 tianshu.ink）
@@ -101,6 +101,7 @@ var ERR_TEXT = {
   SEND_FAILED: "邮件发送失败，稍后再试（急的话联系管理员）",
   MISSING_FIELDS: "邮箱、验证码和密码都要填",
   RATE_LIMITED: "操作太频繁，稍等几分钟再试",
+  EMAIL_TAKEN: "这个邮箱已经注册过了——直接去登录页，或换一个邮箱",
 };
 
 /* 发送验证码 + 60s 倒计时 */
@@ -126,7 +127,7 @@ var ERR_TEXT = {
       return;
     }
     msg.className = "msg"; msg.textContent = "";
-    btn.disabled = true;
+    btn.disabled = true; btn.textContent = "发送中…";   // 外测#4：发码加载反馈
     fetch(API_BASE + "/api/v1/personals/send-code", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -135,25 +136,29 @@ var ERR_TEXT = {
       return r.json().then(function (d) { return { ok: r.ok, d: d }; });
     }).then(function (res) {
       if (res.ok) {
-        setMsgInner("✅ 验证码已发送到 " + email + "，5 分钟内有效");
+        setMsg("✅ 验证码已发送到 " + email + "，5 分钟内有效", "ok");  // 外测#4：绿色成功
         countdown = 60;
         tick();
       } else {
         var code = (res.d && res.d.detail) || "UNKNOWN";
-        setMsgInner("❌ " + (ERR_TEXT[code] || ("发送失败：" + code)));
-        btn.disabled = false;
+        setMsg("❌ " + (ERR_TEXT[code] || ("发送失败：" + code)), "bad");
+        btn.disabled = false; btn.textContent = "发送验证码";
       }
     }).catch(function () {
-      setMsgInner("❌ 网络错误：连不上服务，稍后重试。");
-      btn.disabled = false;
+      setMsg("❌ 网络错误：连不上服务，稍后重试。", "bad");
+      btn.disabled = false; btn.textContent = "发送验证码";
     });
   });
 })();
 
-function setMsgInner(text) {
+function setMsg(text, kind) {
   var msg = document.getElementById("msg");
-  msg.className = "msg bad";
+  msg.className = "msg " + (kind || "bad");
   msg.textContent = text;
+}
+
+function setMsgInner(text) {   // 兼容旧调用（成功文案不再误红）
+  setMsg(text, "ok");
 }
 
 document.getElementById("regForm").addEventListener("submit", function (ev) {
@@ -177,7 +182,9 @@ document.getElementById("regForm").addEventListener("submit", function (ev) {
     if (res.ok && res.d && res.d.personal) {
       var p = res.d.personal;
       msg.className = "msg ok";
-      msg.innerHTML = "✅ 注册成功，等待管理员审核。<br>审核通过后，用账号密码到 <a href='login.html' style='color:inherit'>登录页</a> 进入个人面板——你的主体 ID 会显示在面板里。";
+      msg.textContent = "✅ 注册成功，等待管理员审核。3 秒后跳转登录页…";
+      document.getElementById("regForm").reset();   // 外测#5：成功清空表单
+      setTimeout(function () { window.location.href = "login.html"; }, 3000);  // 外测#5：自动跳转
     } else {
       var code = (res.d && res.d.detail) || "BAD_REQUEST";
       msg.className = "msg bad";
