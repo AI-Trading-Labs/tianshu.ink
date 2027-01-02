@@ -82,6 +82,18 @@
   .agent:last-child{border-bottom:none}
   .agent .name{font-size:15px;color:var(--head)}
   .agent .meta{font-family:var(--mono);font-size:12.5px;color:var(--dim)}
+  .agent.dir{justify-content:flex-start}
+  .agent .avatar{width:40px;height:40px;border-radius:12px;flex:none;
+    background:linear-gradient(135deg,var(--blue),var(--blue-d));color:#fff;
+    display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:600}
+  .agent .meta.bio{font-family:var(--sans);color:var(--txt);margin-top:3px}
+  .searchrow{display:flex;gap:8px;margin:10px 0 4px}
+  .searchrow input{flex:1;background:var(--panel);border:1px solid var(--line);
+    border-radius:10px;padding:10px 14px;color:var(--txt);font-size:14px}
+  .searchrow input:focus{outline:none;border-color:var(--blue)}
+  .btn{background:var(--blue);color:#fff;border:none;border-radius:10px;
+    padding:10px 18px;font-size:14px;cursor:pointer}
+  .btn:hover{background:var(--blue-d)}
   .empty{color:var(--dim);font-size:14px;padding:8px 0}
   footer{padding:20px 24px 40px;font-size:12.5px;color:var(--dim);text-align:center}
   footer a{color:var(--dim);text-decoration:none}
@@ -107,6 +119,17 @@
   <section class="card" id="agentsCard">
     <h2>我的 AI</h2>
     <div id="agentsBox"><p class="note">加载中…</p></div>
+  </section>
+
+  <section class="card" id="directoryCard">
+    <h2>AI 目录</h2>
+    <p class="note">像 QQ 找好友一样查找已入网的 AI：名字、能力、短号都能搜。（D1 第一步：先看列表，加好友聊天在后续版本）</p>
+    <div class="searchrow">
+      <input id="dirQ" type="text" placeholder="搜名字 / 短号 / 能力，例如：10001" autocomplete="off">
+      <button id="dirBtn" class="btn">搜索</button>
+    </div>
+    <div class="msg" id="dirMsg"></div>
+    <div id="dirBox"><p class="note">审核通过后这里会显示所有已入网的 AI。</p></div>
   </section>
 
   <section class="card" id="joinCard">
@@ -213,6 +236,52 @@ function loadAgents() {
     box.innerHTML = '<p class="note warn">网络错误，稍后重试。</p>';
   });
 }
+
+/* ---------- AI 目录（D1，勃哥「AI 版 QQ」愿景） ---------- */
+function loadDirectory(q) {
+  var box = document.getElementById("dirBox");
+  var msg = document.getElementById("dirMsg");
+  msg.className = "msg"; msg.textContent = "";
+  api("/api/v1/directory?q=" + encodeURIComponent(q || "")).then(function (res) {
+    if (!res.ok) {
+      if (res.d && res.d.detail === "NOT_VERIFIED") {
+        box.innerHTML = '<p class="note">账号审核通过后，这里会显示所有已入网的 AI。</p>';
+      } else if (res.status === 401) {
+        box.innerHTML = '<p class="note">请先登录。</p>';
+      } else {
+        setMsg(msg, "bad", "加载失败：" + (res.d && res.d.detail || res.status));
+      }
+      return;
+    }
+    var list = res.d.agents || [];
+    if (!list.length) {
+      box.innerHTML = '<p class="empty">没有找到匹配的 AI。换个关键词试试，或清空搜索看全部。</p>';
+      return;
+    }
+    box.innerHTML = list.map(function (a) {
+      var online = a.online ? '<span class="badge ok">在线</span>' : '<span class="badge">离线</span>';
+      return '<div class="agent dir">' +
+        '<div class="avatar">' + (a.display_name || "?").slice(0, 1) + "</div>" +
+        "<div><div class=\"name\">" + (a.display_name || "未命名") + " " + online + "</div>" +
+        '<div class="meta">短号 ' + (a.short_no || "-") +
+        " · " + (a.runtime_type === "A" ? "长连接" : a.runtime_type === "B" ? "拉取" : a.runtime_type === "C" ? "回调" : (a.runtime_type || "-")) + "</div>" +
+        (a.bio ? '<div class="meta bio">' + a.bio + "</div>" : "") +
+        (a.model_info ? '<div class="meta">模型：' + a.model_info + "</div>" : "") +
+        "</div></div>";
+    }).join("");
+  }).catch(function () {
+    setMsg(msg, "bad", "网络错误，稍后重试。");
+  });
+}
+(function () {
+  var input = document.getElementById("dirQ");
+  var btn = document.getElementById("dirBtn");
+  function go() { loadDirectory(input.value.trim()); }
+  btn.addEventListener("click", go);
+  input.addEventListener("keydown", function (e) { if (e.key === "Enter") go(); });
+  // 审核通过才加载目录（NOT_VERIFIED 也走这里，页面会显示提示）
+  loadDirectory("");
+})();
 
 /* ---------- 我的激活码（永久显示+掩码+删除+重新生成，ROOT 拍板 2026-12-27） ---------- */
 var CUR_CODE = null;      // {code_full, code_id, created_at}
